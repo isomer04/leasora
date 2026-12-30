@@ -19,8 +19,8 @@ Coverage:
   ``Born \\d{4}`` form. Bare dates (e.g. an effective-date ``03/14/2025``
   on a lease) are NOT redacted.
 - Person name — Unicode-aware, allows ``[\\p{L}\\p{M}'-]``, honours
-  ``, Jr.|Sr.|II|III|IV`` suffixes without consuming trailing sentence
-  punctuation. Anchored to a landlord/tenant/lessor/lessee role label so
+  middle initials and ``, Jr.|Sr.|II|III|IV`` suffixes without consuming
+  trailing sentence punctuation. Anchored to a landlord/tenant/lessor/lessee role label so
   a bare ``Jane Smith`` in prose is NOT redacted (callers that need that
   should route through ``services.eval.judges.audit_for_pii`` as a
   detection layer, not rely on this regex alone).
@@ -52,6 +52,36 @@ from regex import Pattern
 # them in catalog order with re.IGNORECASE | re.UNICODE. Patterns are largely
 # disjoint on realistic lease text; catalog order is therefore not significant.
 
+# Lease prose is full of "<number> <words> ... court/place/way/street" ("within
+# 21 days or you can go to court"), so an address needs a street-name shape,
+# not just a number and a street word somewhere after it.
+_NOT_A_HOUSE_NUMBER = (
+    r"(?!(?:calendar|business|consecutive|minutes?|hours?|days?|weeks?|months?|years?"
+    r"|percent)\b)"
+)
+_ADDRESS_WORD = r"(?-i:[\p{Lu}0-9])[\p{L}\p{M}0-9.'’\-]*"
+_STREET_SUFFIX = r"(?:Street|St|Avenue|Ave|Boulevard|Blvd|Road|Rd|Lane|Ln)"
+# These are ordinary words too, so they only count when capitalized.
+_AMBIGUOUS_STREET_SUFFIX = (
+    r"(?-i:Drive|DRIVE|Dr|DR|Court|COURT|Ct|CT|Place|PLACE|Pl|PL|Way|WAY"
+    r"|Circle|CIRCLE|Cir|CIR|Terrace|TERRACE|Ter|TER)"
+)
+
+_ROLE_LABEL = (
+    r"(?:landlord's? representative|tenant's? representative|co-tenant|co-landlord"
+    r"|landlord|tenant|lessor|lessee|owner|renter|landlady|agent)"
+)
+# "Tenant: Jane" or "Tenant - Jane", but never the hyphen in "tenant-friendly".
+_ROLE_SEPARATOR = r"\s*(?::\s*|[\-\u2013\u2014][ \t]+)"
+# A name word starts with a capital (or an uncased script), is not the next
+# role label, and is not the verb of a sentence like "Landlord: Shall maintain".
+_NAME_WORD = (
+    rf"(?!{_ROLE_LABEL}{_ROLE_SEPARATOR})"
+    r"(?!(?:shall|will|must|may|is|are|has|agrees|pays|responsible|not)\b)"
+    r"(?-i:[\p{Lu}\p{Lo}])(?:[\p{L}\p{M}'’\-]+|\.)?"
+)
+
+
 PII_PATTERNS: dict[str, str] = {
     "ssn": r"\b\d{3}-\d{2}-\d{4}\b",
     "credit_card": r"\b\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4}\b",
@@ -70,11 +100,10 @@ PII_PATTERNS: dict[str, str] = {
     "email": r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
     "phone": r"\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b",
     "street_address": (
-        r"\b\d{1,6}\s+[A-Za-z0-9]"
-        r"(?:[A-Za-z0-9.\s]{0,30})?\s"
-        r"(?:Street|St\.?|Avenue|Ave\.?|Boulevard|Blvd\.?|Drive|Dr\.?|"
-        r"Lane|Ln\.?|Road|Rd\.?|Court|Ct\.?|Place|Pl\.?|Way|Circle|Cir\.?|"
-        r"Terrace|Ter\.?)\b"
+        rf"\b\d{{1,6}}\s+{_NOT_A_HOUSE_NUMBER}(?:{_ADDRESS_WORD}\s+){{1,4}}"
+        rf"(?:{_STREET_SUFFIX}|{_AMBIGUOUS_STREET_SUFFIX})\b"
+        # Lowercase form ("123 main street"): exactly one name word.
+        rf"|\b\d{{1,6}}\s+{_NOT_A_HOUSE_NUMBER}[a-z]+\s+{_STREET_SUFFIX}\b"
     ),
     # Date of birth
     "date_of_birth": (
@@ -92,14 +121,9 @@ PII_PATTERNS: dict[str, str] = {
     ),
     # Person name
     "person_name": (
-        # Role label (case-insensitive).
-        r"(?i:(?:landlord|tenant|lessor|lessee|owner|renter|landlady|"
-        r"landlord's? representative|tenant's? representative|co-tenant|"
-        r"co-landlord|agent))"
-        r"\s*[:\-]\s*"
-        # First letter must be Unicode-letter (any script, no leading digit).
-        r"[\p{L}][\p{L}\p{M}'\-]+"
-        r"(?:\s+[\p{L}][\p{L}\p{M}'\-]+){0,3}"
+        # Role label (case-insensitive), then up to four name words on the
+        # same line, so the next party's label is never swallowed.
+        rf"{_ROLE_LABEL}{_ROLE_SEPARATOR}{_NAME_WORD}(?:[ \t]+{_NAME_WORD}){{0,3}}"
         # Optional suffix: accepts both ", Jr./Sr./II/III/IV" with comma
         # (formal style) and bare "Jr./Sr./II/III/IV" (colloquial) — the
         # trailing lookahead ensures we don't eat sentence-ending
