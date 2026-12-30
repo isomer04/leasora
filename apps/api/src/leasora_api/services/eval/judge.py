@@ -112,7 +112,7 @@ def judge_answer(
             parsed = json.loads(stripped)
         except json.JSONDecodeError:
             # raw is the LLM's verbatim echo; redact before logging.
-            logger.warning("Judge response was not valid JSON: %s", redact_pii(raw[:200]))
+            logger.warning("Judge response was not valid JSON: %s", redact_pii(raw)[:200])
             return _default_verdict()
 
     verdict: dict[str, object] = {

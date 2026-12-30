@@ -264,13 +264,15 @@ class ComparisonService:
                 differences.append(
                     ComparisonDifference(
                         clause_type=diff.clause_type or clause_type,
-                        lease1_value=diff.lease1_value,
-                        lease2_value=diff.lease2_value,
-                        difference=diff.difference,
+                        # The LLM sees raw clause text, so its summary can echo
+                        # PII. Redact here, as the /ask response does.
+                        lease1_value=redact_pii(diff.lease1_value),
+                        lease2_value=redact_pii(diff.lease2_value),
+                        difference=redact_pii(diff.difference),
                     )
                 )
             if parsed.insight:
-                insights.append(parsed.insight)
+                insights.append(redact_pii(parsed.insight))
 
         return differences, insights, len(prompts), failed
 
@@ -334,7 +336,7 @@ class ComparisonService:
             logger.warning(
                 "Comparison LLM output failed schema validation for clause type '%s': %s",
                 clause_type,
-                redact_pii(str(raw_output)[:200]),
+                redact_pii(str(raw_output))[:200],
             )
             return None
 
@@ -364,7 +366,9 @@ class ComparisonService:
                 clause type is only in lease 2, so the row still reads
                 left-to-right as [lease1, lease2]).
         """
-        excerpt = redact_pii(chunks[0]["text"][:_ONE_SIDED_EXCERPT_CHARS]) if chunks else ""
+        # Redact before cutting: a cut through the middle of an SSN or phone
+        # number leaves digits that no pattern recognizes.
+        excerpt = redact_pii(chunks[0]["text"])[:_ONE_SIDED_EXCERPT_CHARS] if chunks else ""
         difference_text = f"Present in {present_lease_name} but missing from {absent_lease_name}"
 
         if swap:

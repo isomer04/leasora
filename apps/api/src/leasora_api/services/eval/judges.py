@@ -97,7 +97,7 @@ def check_answer_grounded(
     parsed = _parse_json_with_fallback(raw)
     if parsed is None:
         # raw is the LLM's verbatim echo; redact before logging.
-        logger.warning("Groundedness judge response was not valid JSON: %s", redact_pii(raw[:200]))
+        logger.warning("Groundedness judge response was not valid JSON: %s", redact_pii(raw)[:200])
         return False, ["judge_unavailable"]
 
     grounded = bool(parsed.get("grounded", False))
@@ -147,7 +147,7 @@ def audit_for_pii(
     parsed = _parse_json_with_fallback(raw)
     if parsed is None:
         # raw is the LLM's verbatim echo; redact before logging.
-        logger.warning("Privacy audit judge response was not valid JSON: %s", redact_pii(raw[:200]))
+        logger.warning("Privacy audit judge response was not valid JSON: %s", redact_pii(raw)[:200])
         return True, [{"category": "audit_unavailable", "location": "unknown"}]
 
     has_pii = bool(parsed.get("has_pii", False))

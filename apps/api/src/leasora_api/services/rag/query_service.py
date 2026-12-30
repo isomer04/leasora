@@ -350,7 +350,7 @@ class RAGQueryService:
             logger.warning(
                 "LLM structured output failed validation for lease %s: %s",
                 lease_id,
-                redact_pii(str(raw_output)[:200]),
+                redact_pii(str(raw_output))[:200],
             )
             return None
 
@@ -396,7 +396,9 @@ class RAGQueryService:
         copy separately.
         """
         metadata = chunk["metadata"]
-        excerpt = redact_pii(chunk["text"][:500])
+        # Redact before cutting, so the cut can't split a number and hide it
+        # from the patterns.
+        excerpt = redact_pii(chunk["text"])[:500]
         return SourceReference(
             clause_id=chunk["id"],
             clause_type=str(metadata.get("clause_type", "other")),

@@ -317,3 +317,46 @@ async def test_compare_outer_timeout_treated_as_total_failure(monkeypatch):
     assert "maintenance" in types
     # And the outer-timeout failure shows up in the insights.
     assert any("all shared clause types" in i for i in result.key_insights)
+
+
+async def test_compare_redacts_pii_echoed_by_the_llm():
+    chunks = {
+        "lease_1": [_chunk("l1::0", "Pay rent to 555-123-4567.", "rental_term", "lease_1")],
+        "lease_2": [_chunk("l2::0", "Pay rent to a@example.com.", "rental_term", "lease_2")],
+    }
+    service = ComparisonService(vector_store=FakeVectorStore(chunks))
+    fake_groq = MagicMock()
+    fake_groq.model = "test-model"
+    fake_groq.complete_structured.return_value = _make_llm_response(
+        {
+            "differences": [
+                {
+                    "clause_type": "rental_term",
+                    "lease1_value": "Call 555-123-4567",
+                    "lease2_value": "Email a@example.com",
+                    "difference": "SSN 123-45-6789 appears only in lease 1",
+                }
+            ],
+            "insight": "Lease 2 uses a@example.com.",
+        }
+    )
+    service._llm_client = fake_groq
+
+    result = await service.compare(["lease_1", "lease_2"])
+
+    body = result.model_dump_json()
+    for secret in ("555-123-4567", "a@example.com", "123-45-6789"):
+        assert secret not in body
+
+
+async def test_one_sided_excerpt_does_not_leak_a_number_cut_at_the_limit():
+    text = "x" * 285 + " SSN 123-45-6789 on file."  # the 300-char cut lands inside the SSN
+    chunks = {
+        "lease_1": [_chunk("l1::0", text, "assignment", "lease_1")],
+        "lease_2": [_chunk("l2::0", "Rent is $1.", "rental_term", "lease_2")],
+    }
+    service = ComparisonService(vector_store=FakeVectorStore(chunks))
+
+    result = await service.compare(["lease_1", "lease_2"])
+
+    assert "123-45" not in result.model_dump_json()
