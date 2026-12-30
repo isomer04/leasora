@@ -32,6 +32,7 @@ from leasora_api.schemas.response import UploadResponse
 from leasora_api.services.ingest.lease_store import lease_store
 from leasora_api.services.ingest.metadata_extractor import metadata_extractor
 from leasora_api.services.ingest.pipeline import pipeline
+from leasora_api.services.ingest.retention import purge_lease
 from leasora_api.utils.identifiers import generate_lease_id
 
 logger = logging.getLogger(__name__)
@@ -50,6 +51,7 @@ router = APIRouter()
         400: {"description": "Invalid file or metadata"},
         413: {"description": "File too large"},
         429: {"description": "Rate limit exceeded"},
+        503: {"description": "Embedding model or vector store unavailable"},
     },
 )
 async def upload_file(
@@ -78,8 +80,9 @@ async def upload_file(
 
     Raises:
         ValidationError: If file or metadata invalid.
-        IngestError: If PDF parsing, chunking, embedding, or storage fails
-            (e.g. a scanned/image-only PDF with no extractable text).
+        IngestError: If the PDF can't be used (e.g. a scanned/image-only PDF
+            with no extractable text).
+        IngestUnavailableError: If embedding or storage fails.
     """
     validate_upload_file_type(file.content_type or "")
     # Fail fast before writing to disk
@@ -146,7 +149,20 @@ async def upload_file(
         validate_upload_file_size(total_bytes)
 
         result = await pipeline.ingest(str(pdf_path), lease_id=lease_id)
-    except Exception as error:
+        try:
+            lease_store.add(
+                lease_id=lease_id,
+                name=name,
+                tenant=tenant,
+                landlord=landlord,
+                chunk_count=result["chunk_count"],
+            )
+        except Exception:
+            # Without a record, the lease can't be listed, deleted or swept by
+            # retention, so its text would stay in the vector store for good.
+            await purge_lease(lease_id, actor="failed_upload")
+            raise
+    except BaseException as error:  # also covers a cancelled request
         ingest_status = type(error).__name__
         # Clean up the saved file on any failure (oversized, ingest error,
         # unexpected exception) so failed uploads don't accumulate orphaned
@@ -159,17 +175,8 @@ async def upload_file(
         record_upload_latency(elapsed_ms)
         record_upload(ingest_status)
 
-    lease_store.add(
-        lease_id=lease_id,
-        name=name,
-        tenant=tenant,
-        landlord=landlord,
-        chunk_count=result["chunk_count"],
-    )
-
-    logger.info(
-        "Ingested lease %s: %d chunks from %s", lease_id, result["chunk_count"], name
-    )
+    # The lease name is user text and often holds a person's name; keep it out of logs.
+    logger.info("Ingested lease %s: %d chunks", lease_id, result["chunk_count"])
 
     # Extraction runs inline: the detail page shows real values
     # immediately at the cost of a slower upload response.

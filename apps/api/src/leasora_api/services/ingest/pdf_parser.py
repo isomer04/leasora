@@ -6,9 +6,25 @@ Scanned/image-only PDFs raise ``ParseError`` because OCR is not supported.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 from leasora_api.core.exceptions import ParseError
+
+logger = logging.getLogger(__name__)
+
+
+def _is_password_error(error: BaseException | None) -> bool:
+    """True if ``error`` is, or wraps, pdfminer's password error."""
+    from pdfminer.pdfdocument import PDFPasswordIncorrect
+
+    while error is not None:
+        if isinstance(error, PDFPasswordIncorrect) or any(
+            isinstance(arg, PDFPasswordIncorrect) for arg in error.args
+        ):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
 
 
 class PDFParser:
@@ -52,7 +68,12 @@ class PDFParser:
                     total_text_chars += len(cleaned)
                     pages.append((page_num, cleaned))
         except Exception as error:
-            raise ParseError(f"Error extracting PDF: {error}") from error
+            if _is_password_error(error):
+                raise ParseError(
+                    "This PDF is password-protected. Please upload an unlocked copy."
+                ) from error
+            logger.warning("PDF extraction failed: %r", error)
+            raise ParseError("The file is damaged or is not a readable PDF.") from error
 
         if total_text_chars == 0:
             raise ParseError(

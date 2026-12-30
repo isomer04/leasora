@@ -134,14 +134,19 @@ class ChromaStore:
         metadatas: list[ChunkMetadata] | None,
     ) -> None:
         collection = self._ensure_collection()
-        kwargs: dict[str, Any] = {
-            "ids": ids,
-            "embeddings": embeddings,
-            "documents": documents,
-        }
-        if metadatas is not None:
-            kwargs["metadatas"] = [dict(meta) for meta in metadatas]
-        collection.add(**kwargs)
+        # Chroma rejects an add() above its batch limit, which a very long
+        # document can exceed.
+        batch_size = int(self._client.get_max_batch_size())
+        for start in range(0, len(ids), batch_size):
+            batch = slice(start, start + batch_size)
+            kwargs: dict[str, Any] = {
+                "ids": ids[batch],
+                "embeddings": embeddings[batch],
+                "documents": documents[batch],
+            }
+            if metadatas is not None:
+                kwargs["metadatas"] = [dict(meta) for meta in metadatas[batch]]
+            collection.add(**kwargs)
 
     async def add(
         self,

@@ -67,6 +67,12 @@ class IngestError(LeasoraError):
     pass
 
 
+class IngestUnavailableError(IngestError):
+    """Raised when ingestion fails on our side (model or storage), not because of the file."""
+
+    pass
+
+
 class IdempotencyKeyError(LeasoraError):
     """Raised when idempotency key validation fails."""
 
@@ -104,6 +110,7 @@ EXCEPTION_TO_STATUS_CODE: dict[type[LeasoraError], int] = {
     LLMError: 503,
     ParseError: 400,
     IngestError: 400,
+    IngestUnavailableError: 503,
     IdempotencyKeyError: 409,
     RateLimitError: 429,
 }
