@@ -1,4 +1,8 @@
-"""Unit tests for LeaseStore.update() (post-ingest metadata patching)."""
+"""Unit tests for LeaseStore: metadata patching and damaged-file handling."""
+
+from pathlib import Path
+
+import pytest
 
 from leasora_api.services.ingest.lease_store import LeaseStore
 
@@ -58,3 +62,34 @@ def test_update_ignores_placeholder_echo(tmp_path):
     assert updated.start_date == "2024-01-01"
     # Sibling fields still apply.
     assert updated.location == "123 Main St"
+
+
+def test_writing_to_a_damaged_store_keeps_the_old_file(tmp_path):
+    """One bad byte must not cost every lease its record."""
+    path = tmp_path / "leases.json"
+    damaged = '{"lease_old": {"id": "lease_old", "name": "Keep me"'
+    path.write_text(damaged)
+
+    store = LeaseStore(path)
+    store.add(lease_id="lease_new", name="New", tenant="", landlord="", chunk_count=1)
+
+    backups = list(tmp_path.glob("leases.json.corrupt-*"))
+    assert [b.read_text() for b in backups] == [damaged]
+    assert [lease.id for lease in store.list_all()] == ["lease_new"]
+
+
+def test_unreadable_store_is_not_overwritten(tmp_path, monkeypatch):
+    path = tmp_path / "leases.json"
+    store = LeaseStore(path)
+    store.add(lease_id="lease_old", name="Keep me", tenant="", landlord="", chunk_count=1)
+    before = path.read_bytes()
+
+    def deny(*_args, **_kwargs):
+        raise PermissionError("locked by another process")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "read_text", deny)
+        with pytest.raises(OSError):
+            store.add(lease_id="lease_new", name="New", tenant="", landlord="", chunk_count=1)
+
+    assert path.read_bytes() == before

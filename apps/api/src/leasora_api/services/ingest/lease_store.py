@@ -19,6 +19,7 @@ a single worker process.
 import json
 import logging
 import tempfile
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
@@ -85,6 +86,33 @@ class LeaseStore:
             logger.exception("Failed to read lease store at %s; treating as empty.", self._path)
             return {}
 
+    def _read_for_update(self) -> dict[str, dict[str, Any]]:
+        """Read the store before a write that replaces the whole file.
+
+        Treating an unreadable file as empty is fine for a listing. Before a
+        write it would erase every other lease's record, and with it the only
+        way to delete or expire those leases.
+
+        Raises:
+            OSError: If the file exists but can't be read. Nothing is written.
+        """
+        if not self._path.exists():
+            return {}
+        raw = self._path.read_text(encoding="utf-8")
+        try:
+            data: dict[str, dict[str, Any]] = json.loads(raw)
+            return data
+        except json.JSONDecodeError:
+            backup = self._path.with_name(f"{self._path.name}.corrupt-{uuid.uuid4().hex[:8]}")
+            self._path.replace(backup)
+            logger.critical(
+                "Lease store %s is not valid JSON. Moved it to %s and started a new one; "
+                "restore the records from that file.",
+                self._path,
+                backup,
+            )
+            return {}
+
     def _write_all(self, data: dict[str, dict[str, Any]]) -> None:
         """Atomically write the full store to disk.
 
@@ -143,7 +171,7 @@ class LeaseStore:
             "created_at": get_timestamp(),
         }
         with self._lock:
-            data = self._read_all()
+            data = self._read_for_update()
             data[lease_id] = entry
             self._write_all(data)
         return LeaseMetadata.model_validate(entry)
@@ -183,7 +211,7 @@ class LeaseStore:
             and swallow this per the upload-route error-handling contract).
         """
         with self._lock:
-            data = self._read_all()
+            data = self._read_for_update()
             entry = data.get(lease_id)
             if entry is None:
                 return None
@@ -205,7 +233,7 @@ class LeaseStore:
     ) -> LeaseMetadata | None:
         """Fill placeholder fields without overwriting user-provided metadata."""
         with self._lock:
-            data = self._read_all()
+            data = self._read_for_update()
             entry = data.get(lease_id)
             if entry is None:
                 return None
@@ -243,7 +271,7 @@ class LeaseStore:
         """
         report = DeletionReport(lease_id=lease_id)
         with self._lock:
-            data = self._read_all()
+            data = self._read_for_update()
             if lease_id not in data:
                 return report
             del data[lease_id]
