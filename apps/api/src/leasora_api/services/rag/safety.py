@@ -88,3 +88,32 @@ def sanitize_chunk(chunk: str, max_length: int = 2000) -> str:
         chunk = chunk[:max_length]
 
     return chunk.strip()
+
+
+_QUOTE_CHARS = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"',
+                              "\u2013": "-", "\u2014": "-"})
+
+
+def _normalize_for_match(text: str) -> str:
+    """Drop differences that don't change the words: case, spacing, quote style."""
+    return " ".join(text.translate(_QUOTE_CHARS).casefold().split())
+
+
+def quote_is_in_text(quote: str, text: str) -> bool:
+    """True if every part of ``quote`` appears in ``text``, in order.
+
+    Parts are separated by an ellipsis, which models use to skip words.
+    """
+    parts = [
+        _normalize_for_match(part).strip(" \"'")
+        for part in re.split(r"\[?(?:\.{3}|\u2026)\]?", quote)
+    ]
+    parts = [part for part in parts if part]
+    haystack = _normalize_for_match(text)
+    position = 0
+    for part in parts:
+        found = haystack.find(part, position)
+        if found == -1:
+            return False
+        position = found + len(part)
+    return bool(parts)

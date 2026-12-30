@@ -171,3 +171,64 @@ class TestAnswerCaching:
         await service.answer_question(LEASE_ID, QUESTION)
 
         assert bm25_cache.get(LEASE_ID) is None
+
+
+class TestQuoteVerification:
+    """``quote`` is shown to the user as verbatim lease text, so it must be that."""
+
+    @pytest.mark.parametrize(
+        "quote",
+        [
+            "Rent is due on the first day of each month.",
+            "rent is due on the  first day\nof each month",
+            "\u201cRent is due on the first day of each month.\u201d",
+            "Rent is due ... Late payments incur a 5% penalty.",
+        ],
+    )
+    async def test_real_quote_is_kept(self, quote: str) -> None:
+        service = make_service(FakeLLM(good_answer(quote=quote)))
+        response = await service.answer_question(LEASE_ID, QUESTION)
+        assert response.quote == quote
+
+    @pytest.mark.parametrize(
+        "quote",
+        [
+            "Rent is due on the fifteenth day of each month.",
+            "Late payments incur a 5% penalty. ... Rent is due",  # out of order
+            "",
+            "...",
+        ],
+    )
+    async def test_quote_missing_from_the_lease_is_dropped(self, quote: str) -> None:
+        service = make_service(FakeLLM(good_answer(quote=quote)))
+        response = await service.answer_question(LEASE_ID, QUESTION)
+        assert response.quote is None
+        assert response.answer == "Rent is due on the 1st."
+
+    async def test_quote_must_come_from_one_clause(self) -> None:
+        llm = FakeLLM(good_answer(quote="Pets are not allowed ... after midnight."))
+        service = make_service(llm, texts=["Pets are not allowed.", "No noise after midnight."])
+        assert (await service.answer_question(LEASE_ID, QUESTION)).quote is None
+
+    async def test_verified_quote_is_still_redacted(self) -> None:
+        text = "Call the manager at 555-123-4567 about repairs."
+        service = make_service(FakeLLM(good_answer(quote=text)), texts=[text])
+        response = await service.answer_question(LEASE_ID, QUESTION)
+        assert response.quote == "Call the manager at [REDACTED_PHONE] about repairs."
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "I don't have enough information in the lease to answer that.",
+        "I don\u2019t have enough information in the lease to answer that.",
+    ],
+)
+async def test_model_refusal_has_the_same_shape_as_a_gate_refusal(answer: str) -> None:
+    """A refusal must not carry a high confidence score and unrelated sources."""
+    service = make_service(FakeLLM(good_answer(answer=answer, quote="")))
+    response = await service.answer_question(LEASE_ID, "Is there a pool?")
+    assert response.answer == REFUSAL_MESSAGE
+    assert response.sources == []
+    assert response.confidence == 0.0
+    assert response.signal is None

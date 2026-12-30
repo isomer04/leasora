@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from pydantic import ValidationError
 
 from leasora_api.core.config import Settings, get_settings
-from leasora_api.core.constants import REFUSAL_MESSAGE
+from leasora_api.core.constants import MODEL_REFUSAL_PREFIX, REFUSAL_MESSAGE
 from leasora_api.core.exceptions import LLMError
 from leasora_api.core.langfuse_client import langfuse_client
 from leasora_api.core.metrics import (
@@ -24,7 +24,7 @@ from leasora_api.schemas.response import AskResponse, SourceReference
 from leasora_api.services.llm.groq_client import GroqClient, groq_client
 from leasora_api.services.llm.registry import registry
 from leasora_api.services.eval.judges import JUDGE_UNAVAILABLE, check_answer_grounded
-from leasora_api.services.rag.safety import sanitize_chunk
+from leasora_api.services.rag.safety import quote_is_in_text, sanitize_chunk
 from leasora_api.services.retrieval.bm25_index import BM25Cache, BM25Index, bm25_cache, fuse_results
 from leasora_api.services.retrieval.embedder import Embedder, embedder
 from leasora_api.services.retrieval.query_cache import QueryCache, query_cache
@@ -304,6 +304,16 @@ class RAGQueryService:
             )
             return fallback, False
 
+        # The distance gate only measures topic. When the clauses are on topic
+        # but don't hold the answer, the prompt tells the model to say so. Give
+        # that the same shape as a gate refusal, not a "70% confident" answer
+        # with sources that don't answer the question.
+        if structured_answer.answer.strip().replace("\u2019", "'").startswith(
+            MODEL_REFUSAL_PREFIX
+        ):
+            record_refusal(str(chunks[0]["metadata"].get("clause_type", "other")) or "other")
+            return AskResponse(answer=REFUSAL_MESSAGE, sources=[], confidence=0.0), True
+
         if settings.answer_guard_enabled:
             context_text = "\n\n".join(chunk["text"] for chunk in chunks)
             grounded, unsupported_claims = await asyncio.to_thread(
@@ -336,16 +346,37 @@ class RAGQueryService:
         # replaced with [REDACTED_*] placeholders. Sources[*].excerpt is
         # redacted inside _to_source_reference.
         safe_answer = redact_pii(structured_answer.answer)
-        safe_quote = redact_pii(structured_answer.quote) if structured_answer.quote else None
+        safe_quote = self._verified_quote(structured_answer.quote, chunks, lease_id)
 
         response = AskResponse(
             answer=safe_answer,
             sources=sources,
             confidence=confidence,
-            quote=safe_quote or None,
+            quote=safe_quote,
             signal=structured_answer.signal,
         )
         return response, True
+
+    @staticmethod
+    def _verified_quote(
+        quote: str, chunks: list[RetrievalResult], lease_id: str
+    ) -> str | None:
+        """Return the redacted quote if a retrieved clause contains it, else ``None``.
+
+        The API calls this field verbatim lease text, but the model writes it,
+        so it can be paraphrased, invented, or planted by the document. An
+        answer without a quote is safer than a made-up quote.
+        """
+        if not quote.strip():
+            return None
+        if any(
+            quote_is_in_text(quote, text)
+            for chunk in chunks
+            for text in (chunk["text"], sanitize_chunk(chunk["text"]))
+        ):
+            return redact_pii(quote)
+        logger.warning("Dropped a quote that is not in the retrieved text (lease %s)", lease_id)
+        return None
 
     @staticmethod
     def _parse_structured_answer(
