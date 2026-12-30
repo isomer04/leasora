@@ -107,3 +107,15 @@ EXCEPTION_TO_STATUS_CODE: dict[type[LeasoraError], int] = {
     IdempotencyKeyError: 409,
     RateLimitError: 429,
 }
+
+
+def status_code_for(error: LeasoraError) -> int:
+    """Return the HTTP status for ``error``, using its nearest mapped base class.
+
+    An exact-type lookup would turn any subclass (such as the circuit
+    breaker's ``LLMError``) into a 500.
+    """
+    for cls in type(error).__mro__:
+        if cls in EXCEPTION_TO_STATUS_CODE:
+            return EXCEPTION_TO_STATUS_CODE[cls]
+    return 500

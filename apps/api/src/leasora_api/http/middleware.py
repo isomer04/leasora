@@ -12,7 +12,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 
 from leasora_api.core.config import get_settings
-from leasora_api.core.exceptions import EXCEPTION_TO_STATUS_CODE, LeasoraError
+from leasora_api.core.exceptions import LeasoraError, status_code_for
 from leasora_api.core.logging import (
     RequestTimer,
     internal_correlation_id_var,
@@ -42,7 +42,7 @@ async def leasora_error_handler(request: Request, error: Exception) -> JSONRespo
     off correctly.
     """
     assert isinstance(error, LeasoraError)
-    status_code = EXCEPTION_TO_STATUS_CODE.get(type(error), 500)
+    status_code = status_code_for(error)
     request_id = request_id_var.get("")
     logger.warning(
         "Domain error in %s %s (request_id=%s): %s",

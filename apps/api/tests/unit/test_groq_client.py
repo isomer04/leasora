@@ -310,3 +310,29 @@ class TestCircuitBreaker:
             client._call_groq("p", 0.3)
         # SDK was NOT consulted again — fast-fail in the circuit check.
         assert client._groq_client.chat.completions.create.call_count == prev_count
+
+
+def test_sdk_does_not_add_its_own_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One call makes MAX_ATTEMPTS requests, not MAX_ATTEMPTS x the SDK's retries."""
+    import httpx
+
+    from leasora_api.core.exceptions import LLMError
+    from leasora_api.services.llm import groq_client as module
+
+    requests: list[httpx.Request] = []
+
+    def always_500(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(500, json={"error": {"message": "down"}})
+
+    monkeypatch.setattr(module.time, "sleep", lambda _seconds: None)
+    client = GroqClient()
+    client._ensure_initialized()
+    client._groq_client = client._groq_client.with_options(
+        http_client=httpx.Client(transport=httpx.MockTransport(always_500))
+    )
+
+    with pytest.raises(LLMError):
+        client.complete("a prompt")
+
+    assert len(requests) == module.MAX_ATTEMPTS
