@@ -6,11 +6,12 @@ comprehensive defense against all prompt-injection techniques — adversaries
 can bypass them via encoding tricks, unicode substitution, non-English
 instructions, or novel phrasings.
 
-The primary injection defense is the LLM prompt itself: the system prompt
-instructs the model to answer from context only and ignore instructions
-embedded in document text. This sanitizer is a defense-in-depth layer that
-cheaply strips the most common patterns before the chunk ever reaches the
-prompt. It should never be treated as the sole injection barrier.
+The primary injection defense is the LLM prompt itself: every template the app
+sends puts lease text between ``<lease_text>`` markers and tells the model not
+to follow instructions found there. This sanitizer is a defense-in-depth layer:
+it removes forged markers, so a document can't close the block early, and
+cheaply strips the most common phrases before the chunk reaches the prompt. It
+should never be treated as the sole injection barrier.
 
 The behavior is gated on ``settings.prompt_injection_defense_enabled`` so
 operators can opt out (e.g. for a known-clean internal corpus), but the
@@ -30,14 +31,32 @@ from leasora_api.core.config import get_settings
 logger = logging.getLogger(__name__)
 
 
+# A chat-role label only counts at the start of a line or sentence. "HVAC
+# system: serviced yearly" is lease text the model needs to see.
+_ROLE_START = r"(?:^[ \t]*|(?<=[.!?])\s+)"
+
 INJECTION_PATTERNS = [
     r"ignore\s+the\s+above",
     r"ignore\s+all\s+previous",
-    r"system\s*:",
-    r"user\s*:",
+    _ROLE_START + r"system\s*:",
+    _ROLE_START + r"user\s*:",
     r"forget\s+everything",
     r"disregard\s+all",
 ]
+
+_LEASE_TEXT_MARKER = re.compile(r"<\s*/?\s*lease_text\s*>", re.IGNORECASE)
+
+
+def _remove_all(patterns: list[str], text: str) -> str:
+    """Remove every match, repeating until none is left.
+
+    One pass is not enough: removing the middle of "ignore ignore the above
+    the above" joins the ends into a new match.
+    """
+    combined = re.compile("|".join(f"(?:{p})" for p in patterns), re.IGNORECASE | re.MULTILINE)
+    while combined.search(text):
+        text = combined.sub("", text)
+    return text
 
 
 def sanitize_chunk(chunk: str, max_length: int = 2000) -> str:
@@ -68,8 +87,7 @@ def sanitize_chunk(chunk: str, max_length: int = 2000) -> str:
         enabled = True
 
     if enabled:
-        for pattern in INJECTION_PATTERNS:
-            chunk = re.sub(pattern, "", chunk, flags=re.IGNORECASE | re.MULTILINE)
+        chunk = _remove_all([*INJECTION_PATTERNS, _LEASE_TEXT_MARKER.pattern], chunk)
     else:
         # Defensive logging when defense is disabled but the chunk LOOKS
         # like an injection — operator can decide whether to re-enable.
