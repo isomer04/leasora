@@ -64,6 +64,13 @@ class QueryCache:
         self.max_size = max_size
         self._store: OrderedDict[str, tuple[str, "AskResponse"]] = OrderedDict()
         self._lock = Lock()
+        self._evictions = 0
+
+    @property
+    def evictions(self) -> int:
+        """Number of ``evict_lease`` calls so far; pass it to ``set``."""
+        with self._lock:
+            return self._evictions
 
     def get(
         self, lease_id: str, question: str, config_flags: tuple[object, ...] = ()
@@ -93,10 +100,18 @@ class QueryCache:
         question: str,
         response: "AskResponse",
         config_flags: tuple[object, ...] = (),
+        if_evictions: int | None = None,
     ) -> None:
-        """Store a response in the cache, evicting the LRU entry if full."""
+        """Store a response in the cache, evicting the LRU entry if full.
+
+        ``if_evictions`` is the value of :attr:`evictions` read before the
+        answer was computed. If a lease was evicted since then, the answer may
+        come from deleted or replaced text, so it is not stored.
+        """
         key = build_cache_key(lease_id, question, config_flags)
         with self._lock:
+            if if_evictions is not None and if_evictions != self._evictions:
+                return
             self._store[key] = (lease_id, response)
             self._store.move_to_end(key)
             while len(self._store) > self.max_size:
@@ -109,6 +124,7 @@ class QueryCache:
             Number of entries evicted.
         """
         with self._lock:
+            self._evictions += 1
             keys_to_remove = [
                 key
                 for key, (stored_lease_id, _) in self._store.items()

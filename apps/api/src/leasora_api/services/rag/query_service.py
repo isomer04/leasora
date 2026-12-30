@@ -23,7 +23,7 @@ from leasora_api.schemas.domain import StructuredAnswer
 from leasora_api.schemas.response import AskResponse, SourceReference
 from leasora_api.services.llm.groq_client import GroqClient, groq_client
 from leasora_api.services.llm.registry import registry
-from leasora_api.services.eval.judges import check_answer_grounded
+from leasora_api.services.eval.judges import JUDGE_UNAVAILABLE, check_answer_grounded
 from leasora_api.services.rag.safety import sanitize_chunk
 from leasora_api.services.retrieval.bm25_index import BM25Cache, BM25Index, bm25_cache, fuse_results
 from leasora_api.services.retrieval.embedder import Embedder, embedder
@@ -137,8 +137,16 @@ class RAGQueryService:
             (like every other entry) on re-ingest via
             ``QueryCache.evict_lease``/``SemanticCache.evict_lease``, so a
             newly-uploaded lease is never blocked by a stale refusal.
+
+            Two results are never cached: a fallback caused by a failed model
+            or judge call (a retry may succeed), and an answer that was still
+            being computed when a lease was deleted or re-ingested (it may
+            quote text that no longer exists).
         """
         settings = get_settings()
+        # Read before retrieval: ``set`` skips the write if this has moved.
+        query_evictions = self._query_cache.evictions
+        semantic_evictions = self._semantic_cache.evictions
         # Include `groq_model` alongside retrieval / reranking settings so a
         # model swap invalidates cached answers.
         config_flags = (
@@ -152,7 +160,6 @@ class RAGQueryService:
             settings.answer_guard_enabled,
             registry.get_version("answer_question"),
         )
-
 
         if settings.cache_enabled:
             cached = self._query_cache.get(lease_id, question, config_flags)
@@ -170,23 +177,34 @@ class RAGQueryService:
                 return cached
             record_cache("semantic", hit=False)
 
-        response = await self._answer_question_uncached(
+        response, cacheable = await self._answer_question_uncached(
             lease_id, question, query_vector, settings
         )
 
-        if settings.cache_enabled:
-            self._query_cache.set(lease_id, question, response, config_flags)
+        if settings.cache_enabled and cacheable:
+            self._query_cache.set(
+                lease_id, question, response, config_flags, if_evictions=query_evictions
+            )
             if settings.semantic_cache_enabled:
                 self._semantic_cache.set(
-                    lease_id, query_vector, response, config_flags
+                    lease_id,
+                    query_vector,
+                    response,
+                    config_flags,
+                    if_evictions=semantic_evictions,
                 )
 
         return response
 
     async def _answer_question_uncached(
         self, lease_id: str, question: str, query_vector: list[float], settings: Settings
-    ) -> AskResponse:
-        """Run the real retrieve -> refuse -> ground -> answer flow (no caching)."""
+    ) -> tuple[AskResponse, bool]:
+        """Run the real retrieve -> refuse -> ground -> answer flow (no caching).
+
+        Returns:
+            Tuple of (response, cacheable). ``cacheable`` is False when the
+            response only reflects a failed model or judge call.
+        """
         dense_top_k = settings.rerank_top_n if settings.rerank_enabled else settings.retrieval_top_k
 
         with self._langfuse.start_span(
@@ -232,7 +250,7 @@ class RAGQueryService:
             if chunks:
                 clause_type = str(chunks[0]["metadata"].get("clause_type", "other")) or "other"
             record_refusal(clause_type)
-            return AskResponse(answer=REFUSAL_MESSAGE, sources=[], confidence=0.0)
+            return AskResponse(answer=REFUSAL_MESSAGE, sources=[], confidence=0.0), True
 
         prompt_version = registry.get_version("answer_question")
         try:
@@ -279,11 +297,12 @@ class RAGQueryService:
         confidence = max(0.0, min(1.0, 1.0 - min_distance))
 
         if structured_answer is None:
-            return AskResponse(
+            fallback = AskResponse(
                 answer=STRUCTURED_OUTPUT_FALLBACK_MESSAGE,
                 sources=sources,
                 confidence=confidence,
             )
+            return fallback, False
 
         if settings.answer_guard_enabled:
             context_text = "\n\n".join(chunk["text"] for chunk in chunks)
@@ -304,9 +323,10 @@ class RAGQueryService:
                     lease_id,
                     redact_pii(str(unsupported_claims)),
                 )
-                return AskResponse(
+                downgraded = AskResponse(
                     answer=REFUSAL_MESSAGE, sources=sources, confidence=confidence
                 )
+                return downgraded, unsupported_claims != JUDGE_UNAVAILABLE
 
         # Apply redact_pii to user-facing fields (answer / quote) before
         # constructing the response. The LLM must see raw text to answer
@@ -318,13 +338,14 @@ class RAGQueryService:
         safe_answer = redact_pii(structured_answer.answer)
         safe_quote = redact_pii(structured_answer.quote) if structured_answer.quote else None
 
-        return AskResponse(
+        response = AskResponse(
             answer=safe_answer,
             sources=sources,
             confidence=confidence,
             quote=safe_quote or None,
             signal=structured_answer.signal,
         )
+        return response, True
 
     @staticmethod
     def _parse_structured_answer(
@@ -370,6 +391,7 @@ class RAGQueryService:
         index.
         """
         settings = get_settings()
+        evictions = self._bm25_cache.evictions
         index = self._bm25_cache.get(lease_id)
         if index is None:
             all_chunks = await self._vector_store.get_by_lease(lease_id)
@@ -377,7 +399,7 @@ class RAGQueryService:
                 return dense_results
             index = BM25Index()
             await index.abuild(all_chunks)
-            self._bm25_cache.set(lease_id, index)
+            self._bm25_cache.set(lease_id, index, if_evictions=evictions)
 
         bm25_results = await index.asearch(question, top_k=top_k)
 
