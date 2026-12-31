@@ -136,8 +136,12 @@ class RequestIDMiddleware:
         status_holder: dict[str, int] = {"status": 500}
         path = scope.get("path", "")
 
+        response_started = False
+
         async def send_with_header(message: dict[str, Any]) -> None:
+            nonlocal response_started
             if message["type"] == "http.response.start":
+                response_started = True
                 status_holder["status"] = int(message.get("status", 500))
                 headers = list(message.get("headers", []))
                 if get_settings().request_id_enabled:
@@ -155,6 +159,14 @@ class RequestIDMiddleware:
         query_hash_token = user_query_hash_var.set("")
         try:
             await self.app(scope, receive, send_with_header)
+        except Exception as error:
+            if response_started:
+                raise
+            # Starlette runs a handler for plain ``Exception`` outside every
+            # middleware. That response has no CORS headers, so the browser
+            # hides it, and no request id. Answer here instead.
+            response = await unhandled_exception_handler(Request(scope), error)
+            await response(scope, receive, send_with_header)  # type: ignore[arg-type]
         finally:
             self._emit_access_log(
                 scope=scope,

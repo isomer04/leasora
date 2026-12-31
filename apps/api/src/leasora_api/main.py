@@ -12,7 +12,7 @@ from leasora_api.core.config import Settings, get_settings
 from leasora_api.core.constants import APP_VERSION
 from leasora_api.core.exceptions import LeasoraError
 from leasora_api.core.langfuse_client import langfuse_client
-from leasora_api.core.logging import reconfigure_from_settings
+from leasora_api.core.logging import configure_app_logging, reconfigure_from_settings
 from leasora_api.core.metrics import metrics_available, render_metrics
 from leasora_api.http import routes
 from leasora_api.http.middleware import (
@@ -31,6 +31,7 @@ _RETENTION_SWEEP_INTERVAL_SECONDS = 24 * 60 * 60
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """App startup and shutdown events."""
+    configure_app_logging()
     settings = get_settings()
     # Reconfigure structured-logging globals from the loaded settings.
     # The HMAC salt only matters for observability, so a load failure here
@@ -130,7 +131,9 @@ def create_app() -> FastAPI:
     )
 
     # Registered via add_exception_handler (not ASGI middleware) so error
-    # responses are still processed by CORSMiddleware below.
+    # responses are still processed by CORSMiddleware below. The ``Exception``
+    # handler is only a backstop: Starlette runs it outside all middleware, so
+    # RequestIDMiddleware answers unhandled errors first.
     app.add_exception_handler(LeasoraError, leasora_error_handler)
     app.add_exception_handler(Exception, unhandled_exception_handler)
 

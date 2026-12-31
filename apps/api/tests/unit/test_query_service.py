@@ -14,6 +14,7 @@ import pytest
 
 from leasora_api.core.config import get_settings
 from leasora_api.core.constants import REFUSAL_MESSAGE
+from leasora_api.core.exceptions import RetrievalError, status_code_for
 from leasora_api.services.rag.query_service import (
     STRUCTURED_OUTPUT_FALLBACK_MESSAGE,
     RAGQueryService,
@@ -232,3 +233,25 @@ async def test_model_refusal_has_the_same_shape_as_a_gate_refusal(answer: str) -
     assert response.sources == []
     assert response.confidence == 0.0
     assert response.signal is None
+
+
+@pytest.mark.parametrize("broken", ["embedder", "store"])
+async def test_search_outage_is_a_503_without_internal_details(
+    monkeypatch: pytest.MonkeyPatch, broken: str
+) -> None:
+    async def fail(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("cannot reach https://internal.example")
+
+    llm = FakeLLM(good_answer())
+    service = make_service(llm)
+    if broken == "embedder":
+        monkeypatch.setattr(service._embedder, "aembed_query", fail)
+    else:
+        monkeypatch.setattr(service._vector_store, "query", fail)
+
+    with pytest.raises(RetrievalError) as caught:
+        await service.answer_question(LEASE_ID, QUESTION)
+
+    assert status_code_for(caught.value) == 503
+    assert "internal.example" not in caught.value.message
+    assert llm.prompts == []

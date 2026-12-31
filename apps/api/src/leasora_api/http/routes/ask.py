@@ -100,7 +100,7 @@ def validate_ask_request(request: AskRequest) -> AskRequest:
         400: {"description": "Invalid lease ID or question"},
         404: {"description": "Lease not found"},
         429: {"description": "Rate limit exceeded"},
-        503: {"description": "LLM unreachable or timed out"},
+        503: {"description": "LLM or lease search unreachable or timed out"},
     },
 )
 async def ask(

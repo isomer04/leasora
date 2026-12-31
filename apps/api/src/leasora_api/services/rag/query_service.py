@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 from leasora_api.core.config import Settings, get_settings
 from leasora_api.core.constants import MODEL_REFUSAL_PREFIX, REFUSAL_MESSAGE
-from leasora_api.core.exceptions import LLMError
+from leasora_api.core.exceptions import LLMError, RetrievalError
 from leasora_api.core.langfuse_client import langfuse_client
 from leasora_api.core.metrics import (
     record_cache,
@@ -45,6 +45,8 @@ STRUCTURED_OUTPUT_FALLBACK_MESSAGE = (
     "I found relevant information but couldn't format a reliable answer. "
     "Please try rephrasing your question."
 )
+
+_RETRIEVAL_UNAVAILABLE_MESSAGE = "Lease search is temporarily unavailable. Please try again."
 
 
 class PromptBuilder:
@@ -119,6 +121,7 @@ class RAGQueryService:
 
         Raises:
             LLMError: If LLM service fails.
+            RetrievalError: If the embedding model or vector store fails.
 
         Observability:
             Emits a Langfuse "retrieval" span (query, top-k, min distance,
@@ -168,7 +171,11 @@ class RAGQueryService:
                 return cached
             record_cache("exact", hit=False)
 
-        query_vector = await self._embedder.aembed_query(question)
+        try:
+            query_vector = await self._embedder.aembed_query(question)
+        except Exception as error:
+            logger.exception("Could not embed the question for lease %s", lease_id)
+            raise RetrievalError(_RETRIEVAL_UNAVAILABLE_MESSAGE) from error
 
         if settings.cache_enabled and settings.semantic_cache_enabled:
             cached = self._semantic_cache.get(lease_id, query_vector, config_flags)
@@ -216,20 +223,13 @@ class RAGQueryService:
                 "rerank_enabled": settings.rerank_enabled,
             },
         ) as retrieval_span:
-            with time_retrieval():
-                chunks = await self._vector_store.query(
-                    embedding=query_vector,
-                    top_k=dense_top_k,
-                    where={"lease_id": {"$eq": lease_id}},
+            try:
+                chunks = await self._retrieve(
+                    lease_id, question, query_vector, dense_top_k, settings
                 )
-
-            if settings.hybrid_enabled:
-                chunks = await self._hybrid_fuse(lease_id, question, chunks, dense_top_k)
-
-            if settings.rerank_enabled and chunks:
-                chunks = await self._reranker.arerank(
-                    question, chunks, top_k=settings.retrieval_top_k
-                )
+            except Exception as error:
+                logger.exception("Retrieval failed for lease %s", lease_id)
+                raise RetrievalError(_RETRIEVAL_UNAVAILABLE_MESSAGE) from error
 
             min_distance = min((chunk["distance"] for chunk in chunks), default=1.0)
             refused = not chunks or min_distance > settings.refusal_threshold
@@ -356,6 +356,31 @@ class RAGQueryService:
             signal=structured_answer.signal,
         )
         return response, True
+
+    async def _retrieve(
+        self,
+        lease_id: str,
+        question: str,
+        query_vector: list[float],
+        dense_top_k: int,
+        settings: Settings,
+    ) -> list[RetrievalResult]:
+        """Dense search, then optional BM25 fusion and reranking."""
+        with time_retrieval():
+            chunks = await self._vector_store.query(
+                embedding=query_vector,
+                top_k=dense_top_k,
+                where={"lease_id": {"$eq": lease_id}},
+            )
+
+        if settings.hybrid_enabled:
+            chunks = await self._hybrid_fuse(lease_id, question, chunks, dense_top_k)
+
+        if settings.rerank_enabled and chunks:
+            chunks = await self._reranker.arerank(
+                question, chunks, top_k=settings.retrieval_top_k
+            )
+        return chunks
 
     @staticmethod
     def _verified_quote(

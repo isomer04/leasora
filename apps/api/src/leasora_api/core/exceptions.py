@@ -55,6 +55,12 @@ class LLMError(LeasoraError):
     pass
 
 
+class RetrievalError(LeasoraError):
+    """Raised when the embedding model, reranker or vector store is unavailable."""
+
+    pass
+
+
 class ParseError(LeasoraError):
     """Raised when parsing/deserialization fails."""
 
@@ -108,6 +114,7 @@ EXCEPTION_TO_STATUS_CODE: dict[type[LeasoraError], int] = {
     NotFoundError: 404,
     ResourceExistsError: 409,
     LLMError: 503,
+    RetrievalError: 503,
     ParseError: 400,
     IngestError: 400,
     IngestUnavailableError: 503,

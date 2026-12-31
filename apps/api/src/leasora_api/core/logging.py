@@ -116,6 +116,28 @@ def get_logger(name: str) -> logging.Logger:
     return logger
 
 
+def configure_app_logging() -> None:
+    """Send the app's own INFO logs to stderr as JSON.
+
+    Called on startup. Modules log through ``logging.getLogger(__name__)``, and
+    uvicorn configures only its own loggers, so without this the access log and
+    the deletion audit log fall below the default WARNING level and vanish.
+    Does nothing to handlers if the operator already configured logging.
+    """
+    app_logger = logging.getLogger("leasora_api")
+    app_logger.setLevel(logging.INFO)
+    if app_logger.handlers or logging.getLogger().handlers:
+        return
+    handler = logging.StreamHandler()
+    handler.setFormatter(
+        _ContextInjectingJsonFormatter(
+            fmt="%(asctime)s %(levelname)s %(name)s %(message)s",
+            rename_fields={"asctime": "timestamp", "levelname": "level"},
+        )
+    )
+    app_logger.addHandler(handler)
+
+
 # Access-log helpers
 
 # Hard-coded secret-salt used by ``hash_query`` so PII-rich question text
