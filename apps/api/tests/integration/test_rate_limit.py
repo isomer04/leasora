@@ -107,3 +107,27 @@ def test_metadata_refresh_endpoint_is_rate_limited(client, monkeypatch):
     assert first.status_code == 404
     assert second.status_code == 429
     assert second.json()["error_code"] == "RateLimitError"
+
+
+def _statuses(client, forwarded_for: list[str]) -> list[int]:
+    return [
+        client.post(
+            "/leases/does-not-exist/metadata", headers={"X-Forwarded-For": value}
+        ).status_code
+        for value in forwarded_for
+    ]
+
+
+def test_forwarded_header_cannot_be_used_to_skip_the_limit(client, monkeypatch):
+    """Any client can send X-Forwarded-For, so by default it changes nothing."""
+    monkeypatch.setattr(get_settings(), "rate_limit_per_minute", 1)
+    assert _statuses(client, ["10.0.0.1", "10.0.0.2"]) == [404, 429]
+
+
+def test_trusted_proxy_uses_the_hop_the_proxy_added(client, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "rate_limit_per_minute", 1)
+    monkeypatch.setattr(settings, "trust_forwarded_for", True)
+    # The first hop is client-supplied; only the last one tells callers apart.
+    assert _statuses(client, ["1.1.1.1, 10.0.0.1", "2.2.2.2, 10.0.0.1"]) == [404, 429]
+    assert _statuses(client, ["1.1.1.1, 10.0.0.2"]) == [404]

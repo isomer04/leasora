@@ -143,7 +143,7 @@ services:
     container_name: leasora-langfuse
     profiles: ["observability"]
     ports:
-      - "3001:3000"
+      - "127.0.0.1:3001:3000"
     depends_on: *langfuse-depends-on
     environment:
       <<: *langfuse-env
@@ -160,8 +160,10 @@ services:
       context: ../..
       dockerfile: apps/api/Dockerfile
     container_name: leasora-api
+    # Loopback only: the API has no login, so anyone who can reach this port
+    # can read and delete every lease (ADR-006).
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - ../../data:/app/data
       - ../../apps/api/src:/app/apps/api/src
@@ -191,7 +193,7 @@ services:
         - NEXT_PUBLIC_API_BASE_URL=http://localhost:8000
     container_name: leasora-web
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
       - NEXT_PUBLIC_API_BASE_URL=http://localhost:8000
       - NODE_ENV=production

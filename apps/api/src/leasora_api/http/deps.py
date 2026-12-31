@@ -16,7 +16,7 @@ from leasora_api.core.exceptions import RateLimitError
 
 # Maximum number of distinct client keys to track. Beyond this, the oldest
 # (least-recently-seen) key is evicted to prevent unbounded memory growth
-# from spoofed X-Forwarded-For headers or many ephemeral clients.
+# from many ephemeral clients.
 _MAX_TRACKED_CLIENTS = 10_000
 
 
@@ -34,7 +34,7 @@ class InMemoryRateLimiter:
 
     Tracks at most ``max_clients`` distinct keys. When the cap is reached,
     the client with the oldest last-seen timestamp is evicted so memory
-    stays bounded even under spoofed-header traffic.
+    stays bounded.
     """
 
     def __init__(self, max_clients: int = _MAX_TRACKED_CLIENTS) -> None:
@@ -139,16 +139,17 @@ async def enforce_rate_limit(request: Request) -> None:
 def _resolve_client_key(request: Request) -> str:
     """Resolve a per-client bucket key for rate limiting.
 
-    Prefers the first hop of ``X-Forwarded-For`` (set by reverse proxies like
-    nginx/ALB/Cloudflare) over ``request.client.host``, which would otherwise
-    be the proxy's own IP for every client behind it. Falls back to a
-    per-connection key derived from ``id(request.client)`` instead of a
-    single shared ``"unknown"`` bucket, so clientless requests (e.g. test
+    Uses the connecting address. With ``trust_forwarded_for`` on, uses the
+    last hop of ``X-Forwarded-For`` instead: that is the entry the trusted
+    proxy appended, while anything before it came from the client. Falls back
+    to a per-connection key derived from ``id(request)`` instead of a single
+    shared ``"unknown"`` bucket, so clientless requests (e.g. test
     transports) don't all collapse into one shared limit.
     """
-    forwarded_for = request.headers.get("x-forwarded-for")
-    if forwarded_for:
-        return forwarded_for.split(",")[0].strip()
+    if get_settings().trust_forwarded_for:
+        hops = [hop.strip() for hop in request.headers.get("x-forwarded-for", "").split(",")]
+        if hops[-1]:
+            return hops[-1]
     if request.client:
         return request.client.host
     return f"unknown-{id(request)}"
