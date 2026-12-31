@@ -64,6 +64,7 @@ describe('AskPage', () => {
             clause_id: 'chunk-0',
             clause_type: 'rental_term',
             excerpt: 'Rent is due on the first day of each month.',
+            page: 3,
           },
         ],
         confidence: 0.9,
@@ -87,6 +88,7 @@ describe('AskPage', () => {
     });
     // The source clause must also render.
     expect(screen.getByText('chunk-0')).toBeInTheDocument();
+    expect(screen.getByText('Page 3')).toBeInTheDocument();
     expect(api.askQuestion).toHaveBeenCalledWith('lease_demo', 'When is rent due?');
   });
 

@@ -154,6 +154,11 @@ export default function LeaseAskPage({ params }: { params: Promise<{ id: string 
                               <Badge status="neutral" size="sm">
                                 {source.clause_type}
                               </Badge>
+                              {source.page != null && (
+                                <Badge status="neutral" size="sm">
+                                  Page {source.page}
+                                </Badge>
+                              )}
                             </div>
                             <p className="text-sm text-ink-secondary">{source.excerpt}</p>
                           </Card>
