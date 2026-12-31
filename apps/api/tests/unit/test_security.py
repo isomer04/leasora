@@ -224,6 +224,12 @@ class TestOrdinaryLeaseProseSurvives:
             "California landlord-tenant law applies.",
             "8.1 Landlord-Paid Utilities: Water, sewer, and trash removal.",
             "Landlord: shall maintain the roof.",
+            "Landlord: Will pay for water.",
+            "Tenant: Electricity and Gas",
+            "Landlord: No pets are allowed.",
+            "Under Section 1950 California Superior Court may award damages.",
+            "You can file in Year 2025 Small Claims Court.",
+            "Section 5 Parking On The Street",
         ],
     )
     def test_not_redacted(self, text: str) -> None:
@@ -238,6 +244,9 @@ class TestOrdinaryLeaseProseSurvives:
             "45 W 3rd St",
             "123 main street",
             "88 EL CAMINO REAL WAY",
+            "456 oak grove avenue",
+            "789 n. main st",
+            "100B Baker Street",
         ],
     )
     def test_real_addresses_still_redacted(self, address: str) -> None:
@@ -257,6 +266,26 @@ class TestPartyBlockNamesDoNotLeak:
 
     def test_middle_initial_does_not_expose_surname(self) -> None:
         assert redact_pii("Tenant: Margaret L. Holloway") == "[REDACTED_PERSON_NAME]"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Tenant: Maria de la Cruz",
+            "Tenant: Ludwig van Beethoven",
+            "Tenant: Dr. Jane Smith",
+            "Agent: Will Smith",
+            "Agent: May Jones",
+            "Tenant: Jane Smith and John Smith",
+            "Tenant: Jane Smith & John Doe",
+            "Tenants: Jane Smith, and John Doe",
+            "Tenant(s): Jane Smith",
+            "Tenant Name: Jane Smith",
+            "Tenant 2: Jane Smith",
+            "Tenant\u2019s Representative: Jane Smith",
+        ],
+    )
+    def test_whole_name_is_redacted(self, text: str) -> None:
+        assert redact_pii(text) == "[REDACTED_PERSON_NAME]"
 
 
 class TestRedactDictStructuralWalk:

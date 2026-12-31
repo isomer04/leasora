@@ -60,6 +60,13 @@ _NOT_A_HOUSE_NUMBER = (
     r"|percent)\b)"
 )
 _ADDRESS_WORD = r"(?-i:[\p{Lu}0-9])[\p{L}\p{M}0-9.'’\-]*"
+# "Section 1950 ... Court" cites a law, not a house.
+_NOT_A_SECTION_NUMBER = (
+    r"(?<!\b(?:sections?|sec\.|articles?|paragraphs?|clauses?|exhibit|chapter|year)\s+)"
+)
+_NOT_A_COURT_OF_LAW = (
+    r"(?<!\b(?:superior|supreme|claims|district|municipal|federal|county|the)\s+(?=court\b))"
+)
 _STREET_SUFFIX = r"(?:Street|St|Avenue|Ave|Boulevard|Blvd|Road|Rd|Lane|Ln)"
 # These are ordinary words too, so they only count when capitalized.
 _AMBIGUOUS_STREET_SUFFIX = (
@@ -67,9 +74,11 @@ _AMBIGUOUS_STREET_SUFFIX = (
     r"|Circle|CIRCLE|Cir|CIR|Terrace|TERRACE|Ter|TER)"
 )
 
+# Forms print the label as "Tenants:", "Tenant(s):", "Tenant Name:" or "Tenant 1:" too.
 _ROLE_LABEL = (
-    r"(?:landlord's? representative|tenant's? representative|co-tenant|co-landlord"
+    r"(?:landlord['’]?s? representative|tenant['’]?s? representative|co-tenant|co-landlord"
     r"|landlord|tenant|lessor|lessee|owner|renter|landlady|agent)"
+    r"(?:\(s\)|s)?(?:['’]s?)?(?:[ \t]+(?:names?|\d{1,2}))?"
 )
 # "Tenant: Jane" or "Tenant - Jane", but never the hyphen in "tenant-friendly".
 _ROLE_SEPARATOR = r"\s*(?::\s*|[\-\u2013\u2014][ \t]+)"
@@ -77,8 +86,28 @@ _ROLE_SEPARATOR = r"\s*(?::\s*|[\-\u2013\u2014][ \t]+)"
 # role label, and is not the verb of a sentence like "Landlord: Shall maintain".
 _NAME_WORD = (
     rf"(?!{_ROLE_LABEL}{_ROLE_SEPARATOR})"
-    r"(?!(?:shall|will|must|may|is|are|has|agrees|pays|responsible|not)\b)"
+    r"(?!(?:shall|must|is|are|has|agrees|pays|responsible|not)\b)"
+    # "Will" and "May" are also first names: "Will Smith", but "Will pay rent".
+    r"(?!(?:will|may)\b(?!(?-i:[ \t]+\p{Lu}\p{Ll})))"
     r"(?-i:[\p{Lu}\p{Lo}])(?:[\p{L}\p{M}'’\-]+|\.)?"
+)
+# Lowercase parts of a surname: "Maria de la Cruz", "Ludwig van Beethoven".
+_NAME_PARTICLES = (
+    r"(?:(?-i:de|del|della|la|las|los|da|das|do|dos|di|du|van|von|der|den|ter|bin|al|el|y)[ \t]+)*"
+)
+_NAME_TITLE = r"(?:(?:Mr|Mrs|Ms|Mx|Dr|Prof)\.?[ \t]+)?"
+# Duties are listed under the same labels ("Tenant: Electricity and gas").
+_NOT_A_DUTY = (
+    r"(?!(?:the|no|any|all|each|if|none|keep|provides?|maintains?|water|gas|electric(?:ity)?"
+    r"|trash|sewer|internet|utilities)\b)"
+)
+_NEXT_NAME_WORD = rf"[ \t]+{_NAME_PARTICLES}{_NAME_WORD}"
+_NAME = rf"{_NAME_TITLE}{_NAME_PARTICLES}{_NOT_A_DUTY}{_NAME_WORD}(?:{_NEXT_NAME_WORD}){{0,3}}"
+# "Jane Smith and John Smith": the second person needs a first and last name,
+# so an ordinary word after "and" is left alone.
+_AND_NAME = (
+    rf"(?:[ \t]*(?:,[ \t]*)?(?:&|\band\b)\s+"
+    rf"{_NAME_TITLE}{_NAME_PARTICLES}{_NOT_A_DUTY}{_NAME_WORD}(?:{_NEXT_NAME_WORD}){{1,3}})"
 )
 
 
@@ -100,10 +129,14 @@ PII_PATTERNS: dict[str, str] = {
     "email": r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
     "phone": r"\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b",
     "street_address": (
-        rf"\b\d{{1,6}}\s+{_NOT_A_HOUSE_NUMBER}(?:{_ADDRESS_WORD}\s+){{1,4}}"
-        rf"(?:{_STREET_SUFFIX}|{_AMBIGUOUS_STREET_SUFFIX})\b"
-        # Lowercase form ("123 main street"): exactly one name word.
-        rf"|\b\d{{1,6}}\s+{_NOT_A_HOUSE_NUMBER}[a-z]+\s+{_STREET_SUFFIX}\b"
+        rf"{_NOT_A_SECTION_NUMBER}\b\d{{1,6}}(?-i:[A-Z])?\s+{_NOT_A_HOUSE_NUMBER}(?:"
+        rf"(?:{_ADDRESS_WORD}\s+){{1,4}}{_NOT_A_COURT_OF_LAW}"
+        rf"(?:{_STREET_SUFFIX}|{_AMBIGUOUS_STREET_SUFFIX})"
+        # Lowercase form ("123 n. main street"): one name word, or two before
+        # a suffix that is never an ordinary word ("456 oak grove avenue").
+        rf"|(?:[nsew]\.?\s+)?[a-z]+\s+{_STREET_SUFFIX}"
+        r"|[a-z]+\s+[a-z]+\s+(?:avenue|ave|boulevard|blvd)"
+        r")\b"
     ),
     # Date of birth
     "date_of_birth": (
@@ -123,7 +156,7 @@ PII_PATTERNS: dict[str, str] = {
     "person_name": (
         # Role label (case-insensitive), then up to four name words on the
         # same line, so the next party's label is never swallowed.
-        rf"{_ROLE_LABEL}{_ROLE_SEPARATOR}{_NAME_WORD}(?:[ \t]+{_NAME_WORD}){{0,3}}"
+        rf"{_ROLE_LABEL}{_ROLE_SEPARATOR}{_NAME}{_AND_NAME}*"
         # Optional suffix: accepts both ", Jr./Sr./II/III/IV" with comma
         # (formal style) and bare "Jr./Sr./II/III/IV" (colloquial) — the
         # trailing lookahead ensures we don't eat sentence-ending
