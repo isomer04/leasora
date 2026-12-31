@@ -23,6 +23,12 @@ The CI check `scripts/check_prompts.py` walks every `*.md` file in this
 directory and fails the build on any fenced JSON example (`` ```json ``
 or `` ``` `` containing a JSON literal).
 
+## Lease text is untrusted
+
+Put any lease text a template takes between `<lease_text>` and `</lease_text>`,
+and tell the model not to follow instructions found inside. Pass the text
+through `sanitize_chunk` first; it removes forged markers.
+
 ## Conventions applied
 
 | Prompt                  | JSON shape style | Status |

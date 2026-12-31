@@ -72,6 +72,23 @@ for platform notes, optional Langfuse services, and troubleshooting.
 
 ## How it works
 
+```mermaid
+flowchart LR
+    Web["Next.js web app"] -->|"HTTP"| API["FastAPI API"]
+    API --> Ingest["Parse, chunk and embed PDF"]
+    Ingest --> Chroma[("Chroma, scoped by lease")]
+    API --> Cache{"Cached answer?"}
+    Cache -->|"yes"| Web
+    Cache -->|"no"| Retrieve["Retrieve clauses"]
+    Chroma --> Retrieve
+    Retrieve --> Gate{"Evidence strong enough?"}
+    Gate -->|"no"| Refuse["Refuse without calling the LLM"]
+    Gate -->|"yes"| Groq["Groq writes a structured answer"]
+    Groq --> Check["Check the quote and redact PII"]
+    Check --> Web
+    Refuse --> Web
+```
+
 1. `pdfplumber` extracts text page by page; scanned PDFs are rejected because
    OCR is not implemented.
 2. A clause-aware splitter creates chunks, and sentence-transformers produces
@@ -81,7 +98,9 @@ for platform notes, optional Langfuse services, and troubleshooting.
 4. A distance gate refuses weak evidence before generation.
 5. Groq produces a structured answer from the selected clauses; Pydantic
    validates it and an optional groundedness judge can reject unsupported text.
-6. Exact and semantic caches are lease-scoped and invalidated on re-ingestion.
+   A quote is shown only if it appears in the retrieved lease text.
+6. Exact and semantic caches are lease-scoped and invalidated on re-ingestion
+   and deletion.
 
 See the [architecture diagrams](docs/ARCHITECTURE.md) and
 [layer dependency rules](docs/architecture/layers.md).
@@ -93,12 +112,19 @@ Results on the current 23-question synthetic golden set:
 | Retrieval configuration | MRR | Refusal accuracy |
 |---|---:|---:|
 | Dense baseline | 0.674 | 0.913 |
-| Cross-encoder reranked | **0.804** | **1.000** |
-| Hybrid without reranking | 0.707 | 0.826 |
-| Hybrid with reranking | **0.804** | **1.000** |
+| Cross-encoder reranked* | **0.804** | **1.000** |
+| Hybrid without reranking* | 0.707 | 0.826 |
+| Hybrid with reranking* | **0.804** | **1.000** |
 
-The reranked configuration also measured faithfulness **1.000**, correctness
-**0.947**, and relevance **0.968** using real Groq calls. These figures are a
+\* Not reproduced from the repo: no saved result file backs these rows. The
+dense baseline is saved in [`baseline.json`](apps/api/tests/evals/baseline.json).
+
+MRR counts the 4 out-of-scope questions as 0, so the highest possible score is
+0.826.
+
+The saved dense baseline run also measured faithfulness **1.000**, correctness
+**0.947**, and relevance **0.968** using real Groq calls. The answer prompt has
+changed since then, so these three need a new run. These figures are a
 small baseline, not a production guarantee. See the
 [full evaluation report](docs/EVALUATION_REPORT.md) for methodology, category
 results, limitations, and reproduction commands.
@@ -106,11 +132,13 @@ results, limitations, and reproduction commands.
 ## Privacy and security
 
 - Uploaded PDFs, chunks, metadata, and caches are stored locally by default.
-- Supported PII patterns are redacted before Chroma metadata, answer-cache,
-  and Langfuse trace persistence. The LLM privacy auditor is an additional
+- Supported PII patterns are redacted in answers, source excerpts, the answer
+  cache, and Langfuse traces. The PDF and the chunks in Chroma keep the
+  original text. The LLM privacy auditor is an additional
   detector, not the guarantee.
-- **Live answers and comparisons send the question and selected, redacted
-  context to Groq.** Do not treat LLM-backed operations as fully offline.
+- **Live answers, comparisons, and metadata extraction send lease text to Groq
+  as written, without redaction,** so the app can answer questions such as "who
+  is the landlord?". Your question is sent too. Do not treat LLM-backed operations as fully offline.
 - Langfuse is disabled unless its enable flag, host, public key, and secret key
   are all configured. The self-hosted stack is an optional Compose profile.
 - Leasora has no user authentication or tenant isolation. Do not expose this

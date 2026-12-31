@@ -19,8 +19,8 @@ Coverage:
   ``Born \\d{4}`` form. Bare dates (e.g. an effective-date ``03/14/2025``
   on a lease) are NOT redacted.
 - Person name — Unicode-aware, allows ``[\\p{L}\\p{M}'-]``, honours
-  ``, Jr.|Sr.|II|III|IV`` suffixes without consuming trailing sentence
-  punctuation. Anchored to a landlord/tenant/lessor/lessee role label so
+  middle initials and ``, Jr.|Sr.|II|III|IV`` suffixes without consuming
+  trailing sentence punctuation. Anchored to a landlord/tenant/lessor/lessee role label so
   a bare ``Jane Smith`` in prose is NOT redacted (callers that need that
   should route through ``services.eval.judges.audit_for_pii`` as a
   detection layer, not rely on this regex alone).
@@ -52,6 +52,65 @@ from regex import Pattern
 # them in catalog order with re.IGNORECASE | re.UNICODE. Patterns are largely
 # disjoint on realistic lease text; catalog order is therefore not significant.
 
+# Lease prose is full of "<number> <words> ... court/place/way/street" ("within
+# 21 days or you can go to court"), so an address needs a street-name shape,
+# not just a number and a street word somewhere after it.
+_NOT_A_HOUSE_NUMBER = (
+    r"(?!(?:calendar|business|consecutive|minutes?|hours?|days?|weeks?|months?|years?"
+    r"|percent)\b)"
+)
+_ADDRESS_WORD = r"(?-i:[\p{Lu}0-9])[\p{L}\p{M}0-9.'’\-]*"
+# "Section 1950 ... Court" cites a law, not a house.
+_NOT_A_SECTION_NUMBER = (
+    r"(?<!\b(?:sections?|sec\.|articles?|paragraphs?|clauses?|exhibit|chapter|year)\s+)"
+)
+_NOT_A_COURT_OF_LAW = (
+    r"(?<!\b(?:superior|supreme|claims|district|municipal|federal|county|the)\s+(?=court\b))"
+)
+_STREET_SUFFIX = r"(?:Street|St|Avenue|Ave|Boulevard|Blvd|Road|Rd|Lane|Ln)"
+# These are ordinary words too, so they only count when capitalized.
+_AMBIGUOUS_STREET_SUFFIX = (
+    r"(?-i:Drive|DRIVE|Dr|DR|Court|COURT|Ct|CT|Place|PLACE|Pl|PL|Way|WAY"
+    r"|Circle|CIRCLE|Cir|CIR|Terrace|TERRACE|Ter|TER)"
+)
+
+# Forms print the label as "Tenants:", "Tenant(s):", "Tenant Name:" or "Tenant 1:" too.
+_ROLE_LABEL = (
+    r"(?:landlord['’]?s? representative|tenant['’]?s? representative|co-tenant|co-landlord"
+    r"|landlord|tenant|lessor|lessee|owner|renter|landlady|agent)"
+    r"(?:\(s\)|s)?(?:['’]s?)?(?:[ \t]+(?:names?|\d{1,2}))?"
+)
+# "Tenant: Jane" or "Tenant - Jane", but never the hyphen in "tenant-friendly".
+_ROLE_SEPARATOR = r"\s*(?::\s*|[\-\u2013\u2014][ \t]+)"
+# A name word starts with a capital (or an uncased script), is not the next
+# role label, and is not the verb of a sentence like "Landlord: Shall maintain".
+_NAME_WORD = (
+    rf"(?!{_ROLE_LABEL}{_ROLE_SEPARATOR})"
+    r"(?!(?:shall|must|is|are|has|agrees|pays|responsible|not)\b)"
+    # "Will" and "May" are also first names: "Will Smith", but "Will pay rent".
+    r"(?!(?:will|may)\b(?!(?-i:[ \t]+\p{Lu}\p{Ll})))"
+    r"(?-i:[\p{Lu}\p{Lo}])(?:[\p{L}\p{M}'’\-]+|\.)?"
+)
+# Lowercase parts of a surname: "Maria de la Cruz", "Ludwig van Beethoven".
+_NAME_PARTICLES = (
+    r"(?:(?-i:de|del|della|la|las|los|da|das|do|dos|di|du|van|von|der|den|ter|bin|al|el|y)[ \t]+)*"
+)
+_NAME_TITLE = r"(?:(?:Mr|Mrs|Ms|Mx|Dr|Prof)\.?[ \t]+)?"
+# Duties are listed under the same labels ("Tenant: Electricity and gas").
+_NOT_A_DUTY = (
+    r"(?!(?:the|no|any|all|each|if|none|keep|provides?|maintains?|water|gas|electric(?:ity)?"
+    r"|trash|sewer|internet|utilities)\b)"
+)
+_NEXT_NAME_WORD = rf"[ \t]+{_NAME_PARTICLES}{_NAME_WORD}"
+_NAME = rf"{_NAME_TITLE}{_NAME_PARTICLES}{_NOT_A_DUTY}{_NAME_WORD}(?:{_NEXT_NAME_WORD}){{0,3}}"
+# "Jane Smith and John Smith": the second person needs a first and last name,
+# so an ordinary word after "and" is left alone.
+_AND_NAME = (
+    rf"(?:[ \t]*(?:,[ \t]*)?(?:&|\band\b)\s+"
+    rf"{_NAME_TITLE}{_NAME_PARTICLES}{_NOT_A_DUTY}{_NAME_WORD}(?:{_NEXT_NAME_WORD}){{1,3}})"
+)
+
+
 PII_PATTERNS: dict[str, str] = {
     "ssn": r"\b\d{3}-\d{2}-\d{4}\b",
     "credit_card": r"\b\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4}\b",
@@ -70,11 +129,14 @@ PII_PATTERNS: dict[str, str] = {
     "email": r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
     "phone": r"\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b",
     "street_address": (
-        r"\b\d{1,6}\s+[A-Za-z0-9]"
-        r"(?:[A-Za-z0-9.\s]{0,30})?\s"
-        r"(?:Street|St\.?|Avenue|Ave\.?|Boulevard|Blvd\.?|Drive|Dr\.?|"
-        r"Lane|Ln\.?|Road|Rd\.?|Court|Ct\.?|Place|Pl\.?|Way|Circle|Cir\.?|"
-        r"Terrace|Ter\.?)\b"
+        rf"{_NOT_A_SECTION_NUMBER}\b\d{{1,6}}(?-i:[A-Z])?\s+{_NOT_A_HOUSE_NUMBER}(?:"
+        rf"(?:{_ADDRESS_WORD}\s+){{1,4}}{_NOT_A_COURT_OF_LAW}"
+        rf"(?:{_STREET_SUFFIX}|{_AMBIGUOUS_STREET_SUFFIX})"
+        # Lowercase form ("123 n. main street"): one name word, or two before
+        # a suffix that is never an ordinary word ("456 oak grove avenue").
+        rf"|(?:[nsew]\.?\s+)?[a-z]+\s+{_STREET_SUFFIX}"
+        r"|[a-z]+\s+[a-z]+\s+(?:avenue|ave|boulevard|blvd)"
+        r")\b"
     ),
     # Date of birth
     "date_of_birth": (
@@ -92,14 +154,9 @@ PII_PATTERNS: dict[str, str] = {
     ),
     # Person name
     "person_name": (
-        # Role label (case-insensitive).
-        r"(?i:(?:landlord|tenant|lessor|lessee|owner|renter|landlady|"
-        r"landlord's? representative|tenant's? representative|co-tenant|"
-        r"co-landlord|agent))"
-        r"\s*[:\-]\s*"
-        # First letter must be Unicode-letter (any script, no leading digit).
-        r"[\p{L}][\p{L}\p{M}'\-]+"
-        r"(?:\s+[\p{L}][\p{L}\p{M}'\-]+){0,3}"
+        # Role label (case-insensitive), then up to four name words on the
+        # same line, so the next party's label is never swallowed.
+        rf"{_ROLE_LABEL}{_ROLE_SEPARATOR}{_NAME}{_AND_NAME}*"
         # Optional suffix: accepts both ", Jr./Sr./II/III/IV" with comma
         # (formal style) and bare "Jr./Sr./II/III/IV" (colloquial) — the
         # trailing lookahead ensures we don't eat sentence-ending

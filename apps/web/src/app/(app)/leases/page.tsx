@@ -7,12 +7,7 @@ import { AlertCircle, Eye, FilePlus2, Plus, Search } from 'lucide-react';
 import { Badge, Button, Card, EmptyState, Input, Pagination, Select } from '@/components/ui';
 import { PAGINATION } from '@/lib/constants';
 import { listLeases, type LeaseMetadata } from '@/lib/api';
-
-function formatDate(iso: string): string {
-  const parsed = new Date(iso);
-  if (Number.isNaN(parsed.getTime())) return iso;
-  return parsed.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-}
+import { formatDate } from '@/lib/utils';
 
 const PAGE_SIZE = PAGINATION.DEFAULT_PAGE_SIZE;
 

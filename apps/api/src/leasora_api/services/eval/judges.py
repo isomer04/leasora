@@ -22,6 +22,10 @@ from leasora_api.services.llm.groq_client import LLMClient, groq_client
 
 logger = logging.getLogger(__name__)
 
+# ``unsupported_claims`` value that means "the judge itself failed", as opposed
+# to "the judge found unsupported claims".
+JUDGE_UNAVAILABLE = ["judge_unavailable"]
+
 _GROUNDEDNESS_PROMPT_TEMPLATE = """You are checking whether an AI-generated answer about a lease \
 agreement is grounded in the retrieved context, or whether it contains unsupported/hallucinated \
 claims.
@@ -92,13 +96,13 @@ def check_answer_grounded(
         raw = client.complete(prompt, temperature=0.0)
     except Exception:
         logger.exception("Groundedness judge LLM call failed")
-        return False, ["judge_unavailable"]
+        return False, list(JUDGE_UNAVAILABLE)
 
     parsed = _parse_json_with_fallback(raw)
     if parsed is None:
         # raw is the LLM's verbatim echo; redact before logging.
-        logger.warning("Groundedness judge response was not valid JSON: %s", redact_pii(raw[:200]))
-        return False, ["judge_unavailable"]
+        logger.warning("Groundedness judge response was not valid JSON: %s", redact_pii(raw)[:200])
+        return False, list(JUDGE_UNAVAILABLE)
 
     grounded = bool(parsed.get("grounded", False))
     unsupported = parsed.get("unsupported_claims", [])
@@ -147,7 +151,7 @@ def audit_for_pii(
     parsed = _parse_json_with_fallback(raw)
     if parsed is None:
         # raw is the LLM's verbatim echo; redact before logging.
-        logger.warning("Privacy audit judge response was not valid JSON: %s", redact_pii(raw[:200]))
+        logger.warning("Privacy audit judge response was not valid JSON: %s", redact_pii(raw)[:200])
         return True, [{"category": "audit_unavailable", "location": "unknown"}]
 
     has_pii = bool(parsed.get("has_pii", False))

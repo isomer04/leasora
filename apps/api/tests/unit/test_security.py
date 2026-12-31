@@ -208,6 +208,86 @@ class TestAuditDrivenFixes:
         assert "[REDACTED_" not in redacted
 
 
+class TestOrdinaryLeaseProseSurvives:
+    """Deadlines and clause wording must not be mistaken for addresses or names."""
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "The landlord must return it within 21 days or you can go to court.",
+            "Rent is late 5 days after the first; notify us in the first place.",
+            "Give 30 days notice before you drive away.",
+            "3 DAYS NOTICE BEFORE COURT",
+            "No more than 2 vehicles may be parked on the street.",
+            "This is a tenant-friendly clause that limits late fees.",
+            "The clause is landlord-friendly.",
+            "California landlord-tenant law applies.",
+            "8.1 Landlord-Paid Utilities: Water, sewer, and trash removal.",
+            "Landlord: shall maintain the roof.",
+            "Landlord: Will pay for water.",
+            "Tenant: Electricity and Gas",
+            "Landlord: No pets are allowed.",
+            "Under Section 1950 California Superior Court may award damages.",
+            "You can file in Year 2025 Small Claims Court.",
+            "Section 5 Parking On The Street",
+        ],
+    )
+    def test_not_redacted(self, text: str) -> None:
+        assert redact_pii(text) == text
+
+    @pytest.mark.parametrize(
+        "address",
+        [
+            "742 Evergreen Terrace",
+            "6420 Sunset Boulevard",
+            "1200 N. La Brea Ave",
+            "45 W 3rd St",
+            "123 main street",
+            "88 EL CAMINO REAL WAY",
+            "456 oak grove avenue",
+            "789 n. main st",
+            "100B Baker Street",
+        ],
+    )
+    def test_real_addresses_still_redacted(self, address: str) -> None:
+        assert redact_pii(f"Unit at {address}, Apt 2") == (
+            "Unit at [REDACTED_STREET_ADDRESS], Apt 2"
+        )
+
+
+class TestPartyBlockNamesDoNotLeak:
+    """Every party in a lease's name block is redacted, not just the first."""
+
+    @pytest.mark.parametrize("separator", ["\n", " "])
+    def test_adjacent_party_labels(self, separator: str) -> None:
+        redacted = redact_pii(f"Landlord: Bob Jones{separator}Tenant: Jane Smith")
+        assert "Jones" not in redacted
+        assert "Jane" not in redacted and "Smith" not in redacted
+
+    def test_middle_initial_does_not_expose_surname(self) -> None:
+        assert redact_pii("Tenant: Margaret L. Holloway") == "[REDACTED_PERSON_NAME]"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Tenant: Maria de la Cruz",
+            "Tenant: Ludwig van Beethoven",
+            "Tenant: Dr. Jane Smith",
+            "Agent: Will Smith",
+            "Agent: May Jones",
+            "Tenant: Jane Smith and John Smith",
+            "Tenant: Jane Smith & John Doe",
+            "Tenants: Jane Smith, and John Doe",
+            "Tenant(s): Jane Smith",
+            "Tenant Name: Jane Smith",
+            "Tenant 2: Jane Smith",
+            "Tenant\u2019s Representative: Jane Smith",
+        ],
+    )
+    def test_whole_name_is_redacted(self, text: str) -> None:
+        assert redact_pii(text) == "[REDACTED_PERSON_NAME]"
+
+
 class TestRedactDictStructuralWalk:
     """Tests for redact_dict structural walk (recursive redaction)."""
 

@@ -197,6 +197,13 @@ class BM25Cache:
         self.max_size = max_size
         self._store: OrderedDict[str, BM25Index] = OrderedDict()
         self._lock = Lock()
+        self._evictions = 0
+
+    @property
+    def evictions(self) -> int:
+        """Number of ``evict_lease`` calls so far; pass it to ``set``."""
+        with self._lock:
+            return self._evictions
 
     def get(self, lease_id: str) -> "BM25Index | None":
         """Return the cached index for ``lease_id``, or ``None`` on a miss.
@@ -210,9 +217,16 @@ class BM25Cache:
                 self._store.move_to_end(lease_id)
             return index
 
-    def set(self, lease_id: str, index: "BM25Index") -> None:
-        """Cache ``index`` for ``lease_id``, evicting the LRU entry if at cap."""
+    def set(
+        self, lease_id: str, index: "BM25Index", if_evictions: int | None = None
+    ) -> None:
+        """Cache ``index`` for ``lease_id``, evicting the LRU entry if at cap.
+
+        ``if_evictions`` works as in :meth:`QueryCache.set`.
+        """
         with self._lock:
+            if if_evictions is not None and if_evictions != self._evictions:
+                return
             self._store[lease_id] = index
             self._store.move_to_end(lease_id)
             while len(self._store) > self.max_size:
@@ -229,6 +243,7 @@ class BM25Cache:
             keyed uniquely by lease_id).
         """
         with self._lock:
+            self._evictions += 1
             keys_to_remove = [key for key in self._store if key == lease_id]
             for key in keys_to_remove:
                 del self._store[key]

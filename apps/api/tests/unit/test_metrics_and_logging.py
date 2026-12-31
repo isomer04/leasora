@@ -14,7 +14,12 @@ is absent. They verify:
 
 from __future__ import annotations
 
+import io
+import json
+import logging
 import time
+
+import pytest
 
 from leasora_api.core.logging import hash_query, reconfigure_from_settings
 from leasora_api.core.metrics import (
@@ -129,3 +134,27 @@ def test_request_timer_advances() -> None:
     second = timer.elapsed_ms()
     assert second >= first
     assert second >= 5.0
+
+
+def test_app_info_logs_are_written_as_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    """uvicorn doesn't set up our loggers, so the access and audit logs need this."""
+    from leasora_api.core.logging import configure_app_logging
+
+    app_logger = logging.getLogger("leasora_api")
+    monkeypatch.setattr(app_logger, "level", logging.NOTSET)
+    monkeypatch.setattr(app_logger, "handlers", [])
+    monkeypatch.setattr(logging.getLogger(), "handlers", [])
+
+    configure_app_logging()
+    configure_app_logging()  # must not add a second handler
+
+    assert len(app_logger.handlers) == 1
+    handler = app_logger.handlers[0]
+    assert isinstance(handler, logging.StreamHandler)
+    stream = io.StringIO()
+    handler.setStream(stream)
+    logging.getLogger("leasora_api.services.ingest.retention").info(
+        "purge_lease", extra={"lease_id": "lease_1"}
+    )
+    line = json.loads(stream.getvalue())
+    assert (line["level"], line["message"], line["lease_id"]) == ("INFO", "purge_lease", "lease_1")

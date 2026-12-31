@@ -13,7 +13,7 @@ from leasora_api.core.config import get_settings
 # Lease ID validation. Accepts the server-generated format from
 # `generate_lease_id()` (``lease_<8-hex-chars>``) as well as any
 # reasonable alphanumeric identifier (for forward compatibility).
-LEASE_ID_PATTERN: Pattern[str] = re.compile(r"^[a-zA-Z0-9_\-]{1,100}$")
+LEASE_ID_PATTERN: Pattern[str] = re.compile(r"[a-zA-Z0-9_\-]{1,100}")
 
 # Question validation
 MAX_QUESTION_LENGTH: int = 1000
@@ -79,7 +79,7 @@ def validate_lease_id(lease_id: str) -> None:
     if not lease_id or not lease_id.strip():
         raise ValidationError("lease_id is required and cannot be empty")
 
-    if not LEASE_ID_PATTERN.match(lease_id):
+    if not LEASE_ID_PATTERN.fullmatch(lease_id):
         raise ValidationError(
             "lease_id must contain only alphanumeric characters, underscores, and hyphens (1-100 chars)"
         )

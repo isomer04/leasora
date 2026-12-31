@@ -55,6 +55,12 @@ class LLMError(LeasoraError):
     pass
 
 
+class RetrievalError(LeasoraError):
+    """Raised when the embedding model, reranker or vector store is unavailable."""
+
+    pass
+
+
 class ParseError(LeasoraError):
     """Raised when parsing/deserialization fails."""
 
@@ -63,6 +69,12 @@ class ParseError(LeasoraError):
 
 class IngestError(LeasoraError):
     """Raised when document ingestion fails."""
+
+    pass
+
+
+class IngestUnavailableError(IngestError):
+    """Raised when ingestion fails on our side (model or storage), not because of the file."""
 
     pass
 
@@ -102,8 +114,22 @@ EXCEPTION_TO_STATUS_CODE: dict[type[LeasoraError], int] = {
     NotFoundError: 404,
     ResourceExistsError: 409,
     LLMError: 503,
+    RetrievalError: 503,
     ParseError: 400,
     IngestError: 400,
+    IngestUnavailableError: 503,
     IdempotencyKeyError: 409,
     RateLimitError: 429,
 }
+
+
+def status_code_for(error: LeasoraError) -> int:
+    """Return the HTTP status for ``error``, using its nearest mapped base class.
+
+    An exact-type lookup would turn any subclass (such as the circuit
+    breaker's ``LLMError``) into a 500.
+    """
+    for cls in type(error).__mro__:
+        if cls in EXCEPTION_TO_STATUS_CODE:
+            return EXCEPTION_TO_STATUS_CODE[cls]
+    return 500

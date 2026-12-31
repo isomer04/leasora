@@ -82,6 +82,13 @@ class SemanticCache:
         self._entries: OrderedDict[int, _Entry] = OrderedDict()
         # Thread-safety: every mutating method takes this lock.
         self._lock = Lock()
+        self._evictions = 0
+
+    @property
+    def evictions(self) -> int:
+        """Number of ``evict_lease`` calls so far; pass it to ``set``."""
+        with self._lock:
+            return self._evictions
 
     def _next_key(self) -> int:
         # ``_next_key`` is only called from inside ``set``'s lock, so it
@@ -141,9 +148,15 @@ class SemanticCache:
         embedding: list[float],
         response: "AskResponse",
         config_flags: tuple[object, ...] = (),
+        if_evictions: int | None = None,
     ) -> None:
-        """Store a question embedding + response; evict LRU entry when full."""
+        """Store a question embedding + response; evict LRU entry when full.
+
+        ``if_evictions`` works as in :meth:`QueryCache.set`.
+        """
         with self._lock:
+            if if_evictions is not None and if_evictions != self._evictions:
+                return
             key = self._next_key()
             self._entries[key] = _Entry(lease_id, embedding, config_flags, response)
             # Keep dict size at most ``max_size`` by evicting the LRU entry on
@@ -158,6 +171,7 @@ class SemanticCache:
             Number of entries evicted.
         """
         with self._lock:
+            self._evictions += 1
             before = len(self._entries)
             keys_to_remove = [
                 key for key, entry in self._entries.items() if entry.lease_id == lease_id

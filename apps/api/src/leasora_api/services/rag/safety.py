@@ -6,11 +6,12 @@ comprehensive defense against all prompt-injection techniques — adversaries
 can bypass them via encoding tricks, unicode substitution, non-English
 instructions, or novel phrasings.
 
-The primary injection defense is the LLM prompt itself: the system prompt
-instructs the model to answer from context only and ignore instructions
-embedded in document text. This sanitizer is a defense-in-depth layer that
-cheaply strips the most common patterns before the chunk ever reaches the
-prompt. It should never be treated as the sole injection barrier.
+The primary injection defense is the LLM prompt itself: every template the app
+sends puts lease text between ``<lease_text>`` markers and tells the model not
+to follow instructions found there. This sanitizer is a defense-in-depth layer:
+it removes forged markers, so a document can't close the block early, and
+cheaply strips the most common phrases before the chunk reaches the prompt. It
+should never be treated as the sole injection barrier.
 
 The behavior is gated on ``settings.prompt_injection_defense_enabled`` so
 operators can opt out (e.g. for a known-clean internal corpus), but the
@@ -24,20 +25,39 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 
 from leasora_api.core.config import get_settings
 
 logger = logging.getLogger(__name__)
 
 
+# A chat-role label only counts at the start of a line or sentence. "HVAC
+# system: serviced yearly" is lease text the model needs to see.
+_ROLE_START = r"(?:^[ \t]*|(?<=[.!?])\s+)"
+
 INJECTION_PATTERNS = [
     r"ignore\s+the\s+above",
     r"ignore\s+all\s+previous",
-    r"system\s*:",
-    r"user\s*:",
+    _ROLE_START + r"system\s*:",
+    _ROLE_START + r"user\s*:",
     r"forget\s+everything",
     r"disregard\s+all",
 ]
+
+_LEASE_TEXT_MARKER = re.compile(r"<\s*/?\s*lease_text\s*>", re.IGNORECASE)
+
+
+def _remove_all(patterns: list[str], text: str) -> str:
+    """Remove every match, repeating until none is left.
+
+    One pass is not enough: removing the middle of "ignore ignore the above
+    the above" joins the ends into a new match.
+    """
+    combined = re.compile("|".join(f"(?:{p})" for p in patterns), re.IGNORECASE | re.MULTILINE)
+    while combined.search(text):
+        text = combined.sub("", text)
+    return text
 
 
 def sanitize_chunk(chunk: str, max_length: int = 2000) -> str:
@@ -68,8 +88,7 @@ def sanitize_chunk(chunk: str, max_length: int = 2000) -> str:
         enabled = True
 
     if enabled:
-        for pattern in INJECTION_PATTERNS:
-            chunk = re.sub(pattern, "", chunk, flags=re.IGNORECASE | re.MULTILINE)
+        chunk = _remove_all([*INJECTION_PATTERNS, _LEASE_TEXT_MARKER.pattern], chunk)
     else:
         # Defensive logging when defense is disabled but the chunk LOOKS
         # like an injection — operator can decide whether to re-enable.
@@ -88,3 +107,44 @@ def sanitize_chunk(chunk: str, max_length: int = 2000) -> str:
         chunk = chunk[:max_length]
 
     return chunk.strip()
+
+
+_QUOTE_CHARS = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201b": "'", "\u201c": '"',
+                              "\u201d": '"', "\u201f": '"', "\u00ad": None, "\u200b": None,
+                              "\u2212": "-"})
+_DASH = r"\s*[-\u2010-\u2015]\s*"
+
+
+def _normalize_for_match(text: str) -> str:
+    """Drop differences that don't change the words.
+
+    That is case, spacing, quote style, ligatures and dashes. A PDF breaks
+    "security" into "secu-" and "rity" at a line end, and the model writes it
+    whole, so dashes are removed along with the space around them. A dash
+    between digits stays, so "5-10 days" never matches "510 days".
+    """
+    text = unicodedata.normalize("NFKC", text.translate(_QUOTE_CHARS)).casefold()
+    text = re.sub(rf"(?<=\d){_DASH}(?=\d)", "\x00", text)
+    text = re.sub(_DASH, "", text).replace("\x00", "-")
+    return " ".join(text.split())
+
+
+def quote_is_in_text(quote: str, text: str) -> bool:
+    """True if every part of ``quote`` appears in ``text``, in order.
+
+    Parts are separated by an ellipsis, which models use to skip words.
+    """
+    parts = [
+        # Models often close a partial quote with a full stop the lease lacks.
+        _normalize_for_match(part).strip(" \"'").rstrip(" .,;:\"'")
+        for part in re.split(r"\[?(?:\.{3}|\u2026)\]?", quote)
+    ]
+    parts = [part for part in parts if part]
+    haystack = _normalize_for_match(text)
+    position = 0
+    for part in parts:
+        found = haystack.find(part, position)
+        if found == -1:
+            return False
+        position = found + len(part)
+    return bool(parts)

@@ -125,3 +125,11 @@ class TestMaxFileSizeBytesConsolidation:
                 validate_upload_file_size(3 * 1024 * 1024)
         finally:
             _gs.cache_clear()
+
+
+def test_lease_id_rejects_a_trailing_newline() -> None:
+    from leasora_api.core.validators import validate_lease_id
+
+    validate_lease_id("lease_ab12cd34")
+    with pytest.raises(ValidationError):
+        validate_lease_id("lease_ab12cd34\n")

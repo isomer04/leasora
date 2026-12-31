@@ -84,3 +84,26 @@ def test_request_id_does_not_crash_on_unusually_long_inbound_id():
     # We replace too-long ids with a generated one rather than echoing them.
     assert echoed != too_long
     assert UUID_RE.match(echoed)
+
+
+def test_unexpected_error_reaches_the_browser_with_its_request_id():
+    """Without CORS headers the browser hides a 500 and shows "Failed to fetch"."""
+    client = _client()
+    with patch(
+        "leasora_api.http.routes.ask.rag_service.answer_question",
+        new=AsyncMock(side_effect=RuntimeError("secret detail")),
+    ):
+        response = client.post(
+            "/ask",
+            json={"lease_id": "lease-1", "question": "When is rent due?"},
+            headers={"Origin": "http://localhost:3000", "X-Request-ID": "trace-500"},
+        )
+
+    assert response.status_code == 500
+    assert response.json() == {
+        "detail": "An unexpected error occurred. Please try again.",
+        "error_code": "INTERNAL_SERVER_ERROR",
+        "request_id": "trace-500",
+    }
+    assert response.headers["x-request-id"] == "trace-500"
+    assert response.headers["access-control-allow-origin"] == "http://localhost:3000"

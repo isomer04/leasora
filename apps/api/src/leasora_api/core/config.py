@@ -53,6 +53,10 @@ class Settings(BaseSettings):
     # API
     rate_limit_enabled: bool = True
     rate_limit_per_minute: int = 30
+    # Only turn this on behind a reverse proxy that sets X-Forwarded-For
+    # itself. Any client can send the header, so trusting it by default would
+    # let one caller look like many and skip the rate limit.
+    trust_forwarded_for: bool = False
 
     # LLM
     groq_api_key: str = ""

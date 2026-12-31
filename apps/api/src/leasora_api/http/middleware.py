@@ -12,7 +12,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 
 from leasora_api.core.config import get_settings
-from leasora_api.core.exceptions import EXCEPTION_TO_STATUS_CODE, LeasoraError
+from leasora_api.core.exceptions import LeasoraError, status_code_for
 from leasora_api.core.logging import (
     RequestTimer,
     internal_correlation_id_var,
@@ -42,7 +42,7 @@ async def leasora_error_handler(request: Request, error: Exception) -> JSONRespo
     off correctly.
     """
     assert isinstance(error, LeasoraError)
-    status_code = EXCEPTION_TO_STATUS_CODE.get(type(error), 500)
+    status_code = status_code_for(error)
     request_id = request_id_var.get("")
     logger.warning(
         "Domain error in %s %s (request_id=%s): %s",
@@ -136,8 +136,12 @@ class RequestIDMiddleware:
         status_holder: dict[str, int] = {"status": 500}
         path = scope.get("path", "")
 
+        response_started = False
+
         async def send_with_header(message: dict[str, Any]) -> None:
+            nonlocal response_started
             if message["type"] == "http.response.start":
+                response_started = True
                 status_holder["status"] = int(message.get("status", 500))
                 headers = list(message.get("headers", []))
                 if get_settings().request_id_enabled:
@@ -155,6 +159,14 @@ class RequestIDMiddleware:
         query_hash_token = user_query_hash_var.set("")
         try:
             await self.app(scope, receive, send_with_header)
+        except Exception as error:
+            if response_started:
+                raise
+            # Starlette runs a handler for plain ``Exception`` outside every
+            # middleware. That response has no CORS headers, so the browser
+            # hides it, and no request id. Answer here instead.
+            response = await unhandled_exception_handler(Request(scope), error)
+            await response(scope, receive, send_with_header)  # type: ignore[arg-type]
         finally:
             self._emit_access_log(
                 scope=scope,

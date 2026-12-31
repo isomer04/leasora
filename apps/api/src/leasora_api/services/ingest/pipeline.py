@@ -6,11 +6,12 @@ the vector store. Each chunk is written with ``source``, ``page``, and
 by clause type.
 """
 
+import asyncio
 import logging
 from pathlib import Path
 from typing import Any
 
-from leasora_api.core.exceptions import IngestError
+from leasora_api.core.exceptions import IngestError, IngestUnavailableError, ParseError
 from leasora_api.services.ingest.chunker import Chunker
 from leasora_api.services.ingest.clause_types import assign_clause_type
 from leasora_api.services.ingest.pdf_parser import PDFParser, parser as pdf_parser
@@ -21,6 +22,8 @@ from leasora_api.services.retrieval.semantic_cache import SemanticCache, cache a
 from leasora_api.services.retrieval.vector_store import ChunkMetadata, VectorStore, chroma
 
 logger = logging.getLogger(__name__)
+
+_UNAVAILABLE_MESSAGE = "The lease could not be indexed right now. Please try again later."
 
 
 class IngestPipeline:
@@ -74,34 +77,16 @@ class IngestPipeline:
             Status dict with ``lease_id``, ``chunk_count``, and ``source``.
 
         Raises:
-            IngestError: If parsing, chunking, or storage fails.
+            IngestError: If the file can't be parsed or holds no usable text.
+            IngestUnavailableError: If embedding or storage fails.
         """
         source = Path(pdf_path).name
 
-        try:
-            pages = self._pdf_parser.parse(pdf_path)
-        except Exception as error:
-            raise IngestError(f"Failed to parse PDF: {error}") from error
-
-        chunk_texts: list[str] = []
-        chunk_metadatas: list[ChunkMetadata] = []
-
-        for page_number, page_text in pages:
-            if not page_text.strip():
-                continue
-            for chunk_text in self._chunker.chunk(page_text):
-                if not chunk_text.strip():
-                    continue
-                chunk_texts.append(chunk_text)
-                # lease_id is stored per-chunk so retrieval can filter to a single lease.
-                chunk_metadatas.append(
-                    ChunkMetadata(
-                        source=source,
-                        page=page_number,
-                        clause_type=assign_clause_type(chunk_text),
-                        lease_id=lease_id,
-                    )
-                )
+        # Parsing a long PDF takes seconds of CPU. In the event loop it would
+        # freeze every other request, health checks included.
+        chunk_texts, chunk_metadatas = await asyncio.to_thread(
+            self._parse_and_chunk, pdf_path, source, lease_id
+        )
 
         if not chunk_texts:
             raise IngestError("No extractable clauses found in document")
@@ -109,7 +94,9 @@ class IngestPipeline:
         try:
             embeddings = await self._embedder.aembed_documents(chunk_texts)
         except Exception as error:
-            raise IngestError(f"Failed to embed document chunks: {error}") from error
+            # The cause can name hosts and file paths, so it goes to the log only.
+            logger.exception("Failed to embed chunks for lease %s", lease_id)
+            raise IngestUnavailableError(_UNAVAILABLE_MESSAGE) from error
 
         ids = [f"{lease_id}::{i}" for i in range(len(chunk_texts))]
 
@@ -126,7 +113,9 @@ class IngestPipeline:
                 metadatas=chunk_metadatas,
             )
         except Exception as error:
-            raise IngestError(f"Failed to store document chunks: {error}") from error
+            logger.exception("Failed to store chunks for lease %s", lease_id)
+            await self._remove_partial_chunks(lease_id)
+            raise IngestUnavailableError(_UNAVAILABLE_MESSAGE) from error
 
         logger.info("Ingested %d chunks for lease %s from %s", len(chunk_texts), lease_id, source)
 
@@ -152,6 +141,46 @@ class IngestPipeline:
             "source": source,
             "chunk_count": len(chunk_texts),
         }
+
+    def _parse_and_chunk(
+        self, pdf_path: str, source: str, lease_id: str
+    ) -> tuple[list[str], list[ChunkMetadata]]:
+        """Read the PDF and split it into tagged chunks (CPU-bound, no I/O to stores)."""
+        try:
+            pages = self._pdf_parser.parse(pdf_path)
+        except ParseError as error:
+            raise IngestError(f"Failed to parse PDF: {error.message}") from error
+        except Exception as error:
+            logger.exception("Unexpected PDF parser failure for lease %s", lease_id)
+            raise IngestError("Failed to parse PDF") from error
+
+        chunk_texts: list[str] = []
+        chunk_metadatas: list[ChunkMetadata] = []
+
+        for page_number, page_text in pages:
+            if not page_text.strip():
+                continue
+            for chunk_text in self._chunker.chunk(page_text):
+                if not chunk_text.strip():
+                    continue
+                chunk_texts.append(chunk_text)
+                # lease_id is stored per-chunk so retrieval can filter to a single lease.
+                chunk_metadatas.append(
+                    ChunkMetadata(
+                        source=source,
+                        page=page_number,
+                        clause_type=assign_clause_type(chunk_text),
+                        lease_id=lease_id,
+                    )
+                )
+        return chunk_texts, chunk_metadatas
+
+    async def _remove_partial_chunks(self, lease_id: str) -> None:
+        """Best-effort cleanup, so a failed ingest leaves no lease text behind."""
+        try:
+            await self._vector_store.delete_by_lease(lease_id)
+        except Exception:
+            logger.exception("Could not remove partial chunks for lease %s", lease_id)
 
 
 pipeline = IngestPipeline()

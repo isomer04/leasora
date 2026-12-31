@@ -64,3 +64,27 @@ def test_ask_200_when_response_fast(client, monkeypatch):
         )
 
     assert response.status_code == 200
+
+
+def test_ask_returns_503_while_the_circuit_breaker_is_open(client, monkeypatch):
+    """The breaker's error subclasses LLMError, so it must not surface as a 500."""
+    from leasora_api.core.exceptions import LLMError
+    from leasora_api.services.llm.groq_client import GroqClient
+
+    groq = GroqClient()
+    groq._groq_client, groq._model_name = object(), "test-model"
+    monkeypatch.setattr(groq, "_circuit_is_open", lambda: True)
+    with pytest.raises(LLMError) as caught:
+        groq.complete("a prompt")
+
+    with patch(
+        "leasora_api.http.routes.ask.rag_service.answer_question",
+        new=AsyncMock(side_effect=caught.value),
+    ):
+        response = client.post(
+            "/ask", json={"lease_id": "lease-1", "question": "When is rent due?"}
+        )
+
+    assert response.status_code == 503
+    assert response.json()["error_code"] == "LLMError"
+    assert "circuit" not in response.json()["detail"].lower()

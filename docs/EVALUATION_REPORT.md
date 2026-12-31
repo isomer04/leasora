@@ -30,6 +30,10 @@ Model versions, provider behavior, and quotas can affect repeatability.
 | Hybrid, no reranking | 0.707 | 0.826 | 0.165 | 0.826 |
 | Hybrid with reranking | **0.804** | 0.826 | 0.165 | **1.000** |
 
+Only the dense baseline has a saved result
+([`baseline.json`](../apps/api/tests/evals/baseline.json)). The other rows were
+not reproduced from the repo.
+
 Settings: `retrieval_top_k=5`, `rerank_top_n=20`, and
 `hybrid_alpha=0.5`.
 
@@ -99,7 +103,7 @@ and a clean payload.
 
 The auditor is a detection layer. `core.security.redact_pii` is a
 deterministic, best-effort safeguard applied before supported content enters
-Chroma metadata, answer caches, or Langfuse traces. It covers configured
+answer caches or Langfuse traces. Chroma keeps the original text. It covers configured
 patterns, but residual PII may remain and the auditor does not redact or block
 persistence itself.
 

@@ -32,8 +32,7 @@ flowchart TD
     Upload["Upload PDF"] --> Parse["Parse each page with pdfplumber"]
     Parse -->|"image-only"| RejectPDF["Reject: OCR is not supported"]
     Parse -->|"text found"| Chunk["Clause-aware chunking"]
-    Chunk --> Redact["Redact supported PII patterns"]
-    Redact --> EmbedDocs["Create sentence-transformer embeddings"]
+    Chunk --> EmbedDocs["Create sentence-transformer embeddings"]
     EmbedDocs --> Store[("Chroma, scoped by lease_id")]
 
     Question["User question"] --> EmbedQuery["Embed query"]
@@ -51,9 +50,10 @@ flowchart TD
     Prompt --> Groq["Groq structured JSON completion"]
     Groq --> Validate["Validate with Pydantic"]
     Validate --> Guard{"Answer guard enabled?"}
-    Guard -->|"no"| Answer["Return cited answer"]
+    Guard -->|"no"| Check["Drop a quote not in the lease, then redact PII"]
     Guard -->|"yes"| Judge["Groundedness judge"]
-    Judge -->|"grounded"| Answer
+    Judge -->|"grounded"| Check
+    Check --> Answer["Return cited answer"]
     Judge -->|"unsupported or unavailable"| Refuse
 ```
 

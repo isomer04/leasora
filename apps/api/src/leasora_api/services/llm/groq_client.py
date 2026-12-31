@@ -105,7 +105,14 @@ class GroqClient:
             raise LLMError("LEASORA_GROQ_API_KEY environment variable not set")
 
         try:
-            self._groq_client = Groq(api_key=settings.groq_api_key, timeout=settings.llm_timeout_seconds)
+            # max_retries=0: the SDK retries twice by default, inside each of
+            # our own attempts and with a fresh timeout each time. That would
+            # triple the calls and overrun the shared deadline in _call_groq.
+            self._groq_client = Groq(
+                api_key=settings.groq_api_key,
+                timeout=settings.llm_timeout_seconds,
+                max_retries=0,
+            )
             self._model_name = settings.groq_model
         except Exception as error:
             # Don't interpolate the underlying exception into the surfaced
@@ -286,7 +293,10 @@ class GroqClient:
         for attempt in range(_MAX_RETRIES + 1):
             if self._circuit_is_open():
                 logger.warning("Groq circuit breaker open; short-circuiting call")
-                raise _CircuitOpenError("Groq provider circuit breaker is open")
+                raise _CircuitOpenError(
+                    "The answer service is temporarily unavailable. Please try again shortly.",
+                    error_code="LLMError",
+                )
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 self._record_failure()

@@ -9,8 +9,8 @@ from typing import TYPE_CHECKING
 from pydantic import ValidationError
 
 from leasora_api.core.config import Settings, get_settings
-from leasora_api.core.constants import REFUSAL_MESSAGE
-from leasora_api.core.exceptions import LLMError
+from leasora_api.core.constants import MODEL_REFUSAL_PREFIX, REFUSAL_MESSAGE
+from leasora_api.core.exceptions import LLMError, RetrievalError
 from leasora_api.core.langfuse_client import langfuse_client
 from leasora_api.core.metrics import (
     record_cache,
@@ -23,8 +23,8 @@ from leasora_api.schemas.domain import StructuredAnswer
 from leasora_api.schemas.response import AskResponse, SourceReference
 from leasora_api.services.llm.groq_client import GroqClient, groq_client
 from leasora_api.services.llm.registry import registry
-from leasora_api.services.eval.judges import check_answer_grounded
-from leasora_api.services.rag.safety import sanitize_chunk
+from leasora_api.services.eval.judges import JUDGE_UNAVAILABLE, check_answer_grounded
+from leasora_api.services.rag.safety import quote_is_in_text, sanitize_chunk
 from leasora_api.services.retrieval.bm25_index import BM25Cache, BM25Index, bm25_cache, fuse_results
 from leasora_api.services.retrieval.embedder import Embedder, embedder
 from leasora_api.services.retrieval.query_cache import QueryCache, query_cache
@@ -45,6 +45,8 @@ STRUCTURED_OUTPUT_FALLBACK_MESSAGE = (
     "I found relevant information but couldn't format a reliable answer. "
     "Please try rephrasing your question."
 )
+
+_RETRIEVAL_UNAVAILABLE_MESSAGE = "Lease search is temporarily unavailable. Please try again."
 
 
 class PromptBuilder:
@@ -119,6 +121,7 @@ class RAGQueryService:
 
         Raises:
             LLMError: If LLM service fails.
+            RetrievalError: If the embedding model or vector store fails.
 
         Observability:
             Emits a Langfuse "retrieval" span (query, top-k, min distance,
@@ -137,8 +140,16 @@ class RAGQueryService:
             (like every other entry) on re-ingest via
             ``QueryCache.evict_lease``/``SemanticCache.evict_lease``, so a
             newly-uploaded lease is never blocked by a stale refusal.
+
+            Two results are never cached: a fallback caused by a failed model
+            or judge call (a retry may succeed), and an answer that was still
+            being computed when a lease was deleted or re-ingested (it may
+            quote text that no longer exists).
         """
         settings = get_settings()
+        # Read before retrieval: ``set`` skips the write if this has moved.
+        query_evictions = self._query_cache.evictions
+        semantic_evictions = self._semantic_cache.evictions
         # Include `groq_model` alongside retrieval / reranking settings so a
         # model swap invalidates cached answers.
         config_flags = (
@@ -153,7 +164,6 @@ class RAGQueryService:
             registry.get_version("answer_question"),
         )
 
-
         if settings.cache_enabled:
             cached = self._query_cache.get(lease_id, question, config_flags)
             if cached is not None:
@@ -161,7 +171,11 @@ class RAGQueryService:
                 return cached
             record_cache("exact", hit=False)
 
-        query_vector = await self._embedder.aembed_query(question)
+        try:
+            query_vector = await self._embedder.aembed_query(question)
+        except Exception as error:
+            logger.exception("Could not embed the question for lease %s", lease_id)
+            raise RetrievalError(_RETRIEVAL_UNAVAILABLE_MESSAGE) from error
 
         if settings.cache_enabled and settings.semantic_cache_enabled:
             cached = self._semantic_cache.get(lease_id, query_vector, config_flags)
@@ -170,23 +184,34 @@ class RAGQueryService:
                 return cached
             record_cache("semantic", hit=False)
 
-        response = await self._answer_question_uncached(
+        response, cacheable = await self._answer_question_uncached(
             lease_id, question, query_vector, settings
         )
 
-        if settings.cache_enabled:
-            self._query_cache.set(lease_id, question, response, config_flags)
+        if settings.cache_enabled and cacheable:
+            self._query_cache.set(
+                lease_id, question, response, config_flags, if_evictions=query_evictions
+            )
             if settings.semantic_cache_enabled:
                 self._semantic_cache.set(
-                    lease_id, query_vector, response, config_flags
+                    lease_id,
+                    query_vector,
+                    response,
+                    config_flags,
+                    if_evictions=semantic_evictions,
                 )
 
         return response
 
     async def _answer_question_uncached(
         self, lease_id: str, question: str, query_vector: list[float], settings: Settings
-    ) -> AskResponse:
-        """Run the real retrieve -> refuse -> ground -> answer flow (no caching)."""
+    ) -> tuple[AskResponse, bool]:
+        """Run the real retrieve -> refuse -> ground -> answer flow (no caching).
+
+        Returns:
+            Tuple of (response, cacheable). ``cacheable`` is False when the
+            response only reflects a failed model or judge call.
+        """
         dense_top_k = settings.rerank_top_n if settings.rerank_enabled else settings.retrieval_top_k
 
         with self._langfuse.start_span(
@@ -198,20 +223,13 @@ class RAGQueryService:
                 "rerank_enabled": settings.rerank_enabled,
             },
         ) as retrieval_span:
-            with time_retrieval():
-                chunks = await self._vector_store.query(
-                    embedding=query_vector,
-                    top_k=dense_top_k,
-                    where={"lease_id": {"$eq": lease_id}},
+            try:
+                chunks = await self._retrieve(
+                    lease_id, question, query_vector, dense_top_k, settings
                 )
-
-            if settings.hybrid_enabled:
-                chunks = await self._hybrid_fuse(lease_id, question, chunks, dense_top_k)
-
-            if settings.rerank_enabled and chunks:
-                chunks = await self._reranker.arerank(
-                    question, chunks, top_k=settings.retrieval_top_k
-                )
+            except Exception as error:
+                logger.exception("Retrieval failed for lease %s", lease_id)
+                raise RetrievalError(_RETRIEVAL_UNAVAILABLE_MESSAGE) from error
 
             min_distance = min((chunk["distance"] for chunk in chunks), default=1.0)
             refused = not chunks or min_distance > settings.refusal_threshold
@@ -232,7 +250,7 @@ class RAGQueryService:
             if chunks:
                 clause_type = str(chunks[0]["metadata"].get("clause_type", "other")) or "other"
             record_refusal(clause_type)
-            return AskResponse(answer=REFUSAL_MESSAGE, sources=[], confidence=0.0)
+            return AskResponse(answer=REFUSAL_MESSAGE, sources=[], confidence=0.0), True
 
         prompt_version = registry.get_version("answer_question")
         try:
@@ -279,11 +297,22 @@ class RAGQueryService:
         confidence = max(0.0, min(1.0, 1.0 - min_distance))
 
         if structured_answer is None:
-            return AskResponse(
+            fallback = AskResponse(
                 answer=STRUCTURED_OUTPUT_FALLBACK_MESSAGE,
                 sources=sources,
                 confidence=confidence,
             )
+            return fallback, False
+
+        # The distance gate only measures topic. When the clauses are on topic
+        # but don't hold the answer, the prompt tells the model to say so. Give
+        # that the same shape as a gate refusal, not a "70% confident" answer
+        # with sources that don't answer the question.
+        if structured_answer.answer.strip().replace("\u2019", "'").startswith(
+            MODEL_REFUSAL_PREFIX
+        ):
+            record_refusal(str(chunks[0]["metadata"].get("clause_type", "other")) or "other")
+            return AskResponse(answer=REFUSAL_MESSAGE, sources=[], confidence=0.0), True
 
         if settings.answer_guard_enabled:
             context_text = "\n\n".join(chunk["text"] for chunk in chunks)
@@ -304,9 +333,10 @@ class RAGQueryService:
                     lease_id,
                     redact_pii(str(unsupported_claims)),
                 )
-                return AskResponse(
+                downgraded = AskResponse(
                     answer=REFUSAL_MESSAGE, sources=sources, confidence=confidence
                 )
+                return downgraded, unsupported_claims != JUDGE_UNAVAILABLE
 
         # Apply redact_pii to user-facing fields (answer / quote) before
         # constructing the response. The LLM must see raw text to answer
@@ -316,15 +346,62 @@ class RAGQueryService:
         # replaced with [REDACTED_*] placeholders. Sources[*].excerpt is
         # redacted inside _to_source_reference.
         safe_answer = redact_pii(structured_answer.answer)
-        safe_quote = redact_pii(structured_answer.quote) if structured_answer.quote else None
+        safe_quote = self._verified_quote(structured_answer.quote, chunks, lease_id)
 
-        return AskResponse(
+        response = AskResponse(
             answer=safe_answer,
             sources=sources,
             confidence=confidence,
-            quote=safe_quote or None,
+            quote=safe_quote,
             signal=structured_answer.signal,
         )
+        return response, True
+
+    async def _retrieve(
+        self,
+        lease_id: str,
+        question: str,
+        query_vector: list[float],
+        dense_top_k: int,
+        settings: Settings,
+    ) -> list[RetrievalResult]:
+        """Dense search, then optional BM25 fusion and reranking."""
+        with time_retrieval():
+            chunks = await self._vector_store.query(
+                embedding=query_vector,
+                top_k=dense_top_k,
+                where={"lease_id": {"$eq": lease_id}},
+            )
+
+        if settings.hybrid_enabled:
+            chunks = await self._hybrid_fuse(lease_id, question, chunks, dense_top_k)
+
+        if settings.rerank_enabled and chunks:
+            chunks = await self._reranker.arerank(
+                question, chunks, top_k=settings.retrieval_top_k
+            )
+        return chunks
+
+    @staticmethod
+    def _verified_quote(
+        quote: str, chunks: list[RetrievalResult], lease_id: str
+    ) -> str | None:
+        """Return the redacted quote if a retrieved clause contains it, else ``None``.
+
+        The API calls this field verbatim lease text, but the model writes it,
+        so it can be paraphrased, invented, or planted by the document. An
+        answer without a quote is safer than a made-up quote.
+        """
+        if not quote.strip():
+            return None
+        if any(
+            quote_is_in_text(quote, text)
+            for chunk in chunks
+            for text in (chunk["text"], sanitize_chunk(chunk["text"]))
+        ):
+            return redact_pii(quote)
+        logger.warning("Dropped a quote that is not in the retrieved text (lease %s)", lease_id)
+        return None
 
     @staticmethod
     def _parse_structured_answer(
@@ -350,7 +427,7 @@ class RAGQueryService:
             logger.warning(
                 "LLM structured output failed validation for lease %s: %s",
                 lease_id,
-                redact_pii(str(raw_output)[:200]),
+                redact_pii(str(raw_output))[:200],
             )
             return None
 
@@ -370,6 +447,7 @@ class RAGQueryService:
         index.
         """
         settings = get_settings()
+        evictions = self._bm25_cache.evictions
         index = self._bm25_cache.get(lease_id)
         if index is None:
             all_chunks = await self._vector_store.get_by_lease(lease_id)
@@ -377,7 +455,7 @@ class RAGQueryService:
                 return dense_results
             index = BM25Index()
             await index.abuild(all_chunks)
-            self._bm25_cache.set(lease_id, index)
+            self._bm25_cache.set(lease_id, index, if_evictions=evictions)
 
         bm25_results = await index.asearch(question, top_k=top_k)
 
@@ -396,7 +474,9 @@ class RAGQueryService:
         copy separately.
         """
         metadata = chunk["metadata"]
-        excerpt = redact_pii(chunk["text"][:500])
+        # Redact before cutting, so the cut can't split a number and hide it
+        # from the patterns.
+        excerpt = redact_pii(chunk["text"])[:500]
         return SourceReference(
             clause_id=chunk["id"],
             clause_type=str(metadata.get("clause_type", "other")),
