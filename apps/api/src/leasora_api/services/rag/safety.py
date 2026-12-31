@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 
 from leasora_api.core.config import get_settings
 
@@ -108,13 +109,24 @@ def sanitize_chunk(chunk: str, max_length: int = 2000) -> str:
     return chunk.strip()
 
 
-_QUOTE_CHARS = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"',
-                              "\u2013": "-", "\u2014": "-"})
+_QUOTE_CHARS = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201b": "'", "\u201c": '"',
+                              "\u201d": '"', "\u201f": '"', "\u00ad": None, "\u200b": None,
+                              "\u2212": "-"})
+_DASH = r"\s*[-\u2010-\u2015]\s*"
 
 
 def _normalize_for_match(text: str) -> str:
-    """Drop differences that don't change the words: case, spacing, quote style."""
-    return " ".join(text.translate(_QUOTE_CHARS).casefold().split())
+    """Drop differences that don't change the words.
+
+    That is case, spacing, quote style, ligatures and dashes. A PDF breaks
+    "security" into "secu-" and "rity" at a line end, and the model writes it
+    whole, so dashes are removed along with the space around them. A dash
+    between digits stays, so "5-10 days" never matches "510 days".
+    """
+    text = unicodedata.normalize("NFKC", text.translate(_QUOTE_CHARS)).casefold()
+    text = re.sub(rf"(?<=\d){_DASH}(?=\d)", "\x00", text)
+    text = re.sub(_DASH, "", text).replace("\x00", "-")
+    return " ".join(text.split())
 
 
 def quote_is_in_text(quote: str, text: str) -> bool:
@@ -123,7 +135,8 @@ def quote_is_in_text(quote: str, text: str) -> bool:
     Parts are separated by an ellipsis, which models use to skip words.
     """
     parts = [
-        _normalize_for_match(part).strip(" \"'")
+        # Models often close a partial quote with a full stop the lease lacks.
+        _normalize_for_match(part).strip(" \"'").rstrip(" .,;:\"'")
         for part in re.split(r"\[?(?:\.{3}|\u2026)\]?", quote)
     ]
     parts = [part for part in parts if part]
